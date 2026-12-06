@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using BepInEx;
@@ -7,18 +6,18 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-namespace CompanionHornAndPortalMod
+namespace CompanionHornMod
 {
 	[BepInPlugin(PluginGuid, PluginName, PluginVersion)]
 	[BepInDependency("com.gabyl.valheim.companionfollower", BepInDependency.DependencyFlags.SoftDependency)]
-	public sealed class CompanionHornAndPortalPlugin : BaseUnityPlugin
+	public sealed class CompanionHornPlugin : BaseUnityPlugin
 	{
-		public const string PluginGuid = "com.gabyl.valheim.companionhornandportal";
-		public const string PluginName = "Companion Horn and Portal";
-		public const string PluginVersion = "1.0.4";
+		public const string PluginGuid = "com.gabyl.valheim.companionhorn";
+		public const string PluginName = "Companion Horn";
+		public const string PluginVersion = "1.0.14";
 
 		internal static ManualLogSource ModLogger { get; private set; }
-		internal static CompanionHornAndPortalPlugin Instance { get; private set; }
+		internal static CompanionHornPlugin Instance { get; private set; }
 		private Harmony harmony;
 
 		private void Awake()
@@ -29,70 +28,28 @@ namespace CompanionHornAndPortalMod
 
 			try
 			{
-				var objectDbAwake = AccessTools.Method(typeof(ObjectDB), "Awake");
-				if (objectDbAwake != null)
-				{
-					harmony.Patch(
-						objectDbAwake,
-						postfix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnObjectDbAwakePostfix))));
-				}
+				TryPatchPostfix(typeof(ObjectDB), "Awake", nameof(HornPatches.OnObjectDbAwakePostfix));
+				TryPatchPostfix(typeof(ObjectDB), "CopyOtherDB", nameof(HornPatches.OnObjectDbCopyPostfix));
+				TryPatchPostfix(typeof(ZNetScene), "Awake", nameof(HornPatches.OnZNetSceneAwakePostfix));
+				TryPatchPostfix(typeof(Player), "FixedUpdate", nameof(HornPatches.OnPlayerFixedUpdatePostfix));
+				TryPatchPostfix(typeof(InventoryGui), "Hide", nameof(HornPatches.OnInventoryGuiHidePostfix));
 
-				var objectDbCopy = AccessTools.Method(typeof(ObjectDB), "CopyOtherDB");
-				if (objectDbCopy != null)
-				{
-					harmony.Patch(
-						objectDbCopy,
-						postfix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnObjectDbCopyPostfix))));
-				}
+				var humanoidStartAttack = AccessTools.FirstMethod(
+					typeof(Humanoid),
+					m => m.Name == "StartAttack" && m.GetParameters().Length >= 2);
+				TryPatchMethod(
+					humanoidStartAttack,
+					"Humanoid.StartAttack",
+					prefix: nameof(HornPatches.OnHumanoidStartAttackPrefix));
 
-				var zNetSceneAwake = AccessTools.Method(typeof(ZNetScene), "Awake");
-				if (zNetSceneAwake != null)
-				{
-					harmony.Patch(
-						zNetSceneAwake,
-						postfix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnZNetSceneAwakePostfix))));
-				}
-
-				var playerFixedUpdate = AccessTools.Method(typeof(Player), "FixedUpdate");
-				if (playerFixedUpdate != null)
-				{
-					harmony.Patch(
-						playerFixedUpdate,
-						postfix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnPlayerFixedUpdatePostfix))));
-				}
-
-				var humanoidStartAttack = AccessTools.FirstMethod(typeof(Humanoid), m => m.Name == "StartAttack");
-				if (humanoidStartAttack != null)
-				{
-					harmony.Patch(
-						humanoidStartAttack,
-						prefix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnHumanoidStartAttackPrefix))));
-				}
-
-				var inventoryGuiHide = AccessTools.Method(typeof(InventoryGui), "Hide");
-				if (inventoryGuiHide != null)
-				{
-					harmony.Patch(
-						inventoryGuiHide,
-						postfix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnInventoryGuiHidePostfix))));
-				}
-
-				var playerTeleportTo = AccessTools.Method(typeof(Player), "TeleportTo");
-				if (playerTeleportTo != null)
-				{
-					harmony.Patch(
-						playerTeleportTo,
-						prefix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnPlayerTeleportToPrefix))),
-						postfix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnPlayerTeleportToPostfix))));
-				}
-
-				var characterDamage = AccessTools.Method(typeof(Character), "Damage");
-				if (characterDamage != null)
-				{
-					harmony.Patch(
-						characterDamage,
-						prefix: new HarmonyMethod(AccessTools.Method(typeof(HornAndPortalPatches), nameof(HornAndPortalPatches.OnCharacterDamagePrefix))));
-				}
+				var characterDamage = AccessTools.FirstMethod(
+					typeof(Character),
+					m => m.Name == "Damage" && m.GetParameters().Length == 1);
+				TryPatchMethod(
+					characterDamage,
+					"Character.Damage",
+					prefix: nameof(HornPatches.OnCharacterDamagePrefix),
+					postfix: nameof(HornPatches.OnCharacterDamagePostfix));
 
 				Logger.LogInfo($"{PluginName} v{PluginVersion} loaded.");
 			}
@@ -102,9 +59,45 @@ namespace CompanionHornAndPortalMod
 			}
 		}
 
+		private void TryPatchPostfix(Type targetType, string methodName, string postfixName)
+		{
+			var method = AccessTools.Method(targetType, methodName);
+			TryPatchMethod(method, $"{targetType.Name}.{methodName}", postfix: postfixName);
+		}
+
+		private void TryPatchMethod(
+			System.Reflection.MethodInfo targetMethod,
+			string label,
+			string prefix = null,
+			string postfix = null)
+		{
+			if (targetMethod == null)
+			{
+				Logger.LogWarning($"Target method not found for patch: {label}");
+				return;
+			}
+
+			var prefixMethod = prefix != null
+				? new HarmonyMethod(AccessTools.Method(typeof(HornPatches), prefix))
+				: null;
+			var postfixMethod = postfix != null
+				? new HarmonyMethod(AccessTools.Method(typeof(HornPatches), postfix))
+				: null;
+
+			var patched = harmony.Patch(targetMethod, prefix: prefixMethod, postfix: postfixMethod);
+			if (patched == null)
+			{
+				Logger.LogWarning($"Harmony patch returned null for: {label}");
+			}
+			else
+			{
+				Logger.LogInfo($"Patched {label} ({targetMethod}).");
+			}
+		}
+
 		private void OnGUI()
 		{
-			HornAndPortalPatches.DrawHornSocketWindow();
+			HornPatches.DrawHornSocketWindow();
 		}
 
 		private void OnDestroy()
@@ -137,11 +130,21 @@ namespace CompanionHornAndPortalMod
 		public float BonusFrostDamage;
 	}
 
-	internal static class HornAndPortalPatches
+	internal static class HornPatches
 	{
 		private const string HornPrefabName = "CompanionHorn";
-		private const string SourceTankardPrefabName = "TankardAnniversary";
 		private const string HornRecipeName = "Recipe_CompanionHorn";
+		private const string HornNameToken = "$item_companion_horn";
+		private const string HornDisplayName = "Kísérő kürt";
+		private const string WorkbenchPrefabName = "piece_workbench";
+
+		private static readonly string[] HornSourcePrefabNames =
+		{
+			"Tankard",
+			"TankardAnniversary",
+			"Tankard_dvergr",
+			"Club"
+		};
 
 		private const string CustomDataFoodPrefabKey = "CompanionHorn_FoodPrefab";
 		private const string CustomDataFoodCountKey = "CompanionHorn_FoodCount";
@@ -149,10 +152,17 @@ namespace CompanionHornAndPortalMod
 		private const string CustomDataFoodStaminaKey = "CompanionHorn_FoodStamina";
 		private const string CustomDataFoodEitrKey = "CompanionHorn_FoodEitr";
 
+		private const int MaxHornFoodCapacity = 20;
+		private const int FoodBatchSize = 5;
+
 		private const float BuffDurationSeconds = 600f;
-		private const float PortalGatherRadiusMeters = 25f;
 		private const float BehaviorTickSeconds = 0.5f;
 		private const float EmptyFoodMessageCooldownSeconds = 15f;
+
+		private const float ScoutScanRadiusMeters = 20f;
+		private const float ScoutEvadeDistanceMeters = 6.5f;
+		private const float ScoutEnemyMemorySeconds = 60f;
+		private const float StrongEnemyHealthThreshold = 250f;
 
 		private static readonly CompanionBehaviorMode[] ModeOrder =
 		{
@@ -170,20 +180,31 @@ namespace CompanionHornAndPortalMod
 		private static readonly Dictionary<int, float> BaseWalkSpeeds = new Dictionary<int, float>();
 		private static readonly Dictionary<int, float> LastEatAttemptTimes = new Dictionary<int, float>();
 
+		private static readonly Dictionary<int, Dictionary<int, float>> ScoutSeenEnemies = new Dictionary<int, Dictionary<int, float>>();
+		private static readonly Dictionary<int, int> ScoutAuthorizedTargetIds = new Dictionary<int, int>();
+
 		private static GameObject clonedHornPrefab;
 		private static Recipe clonedHornRecipe;
+		private static bool loggedHornReady;
+		private static bool loggedMissingSource;
+		private static bool localizationHooked;
 		private static float behaviorElapsed;
 
 		private static bool socketWindowOpen;
 		private static ItemDrop.ItemData activeHornItem;
-		private static Rect socketWindowRect = new Rect(460f, 140f, 340f, 280f);
+		private static Rect socketWindowRect = new Rect(460f, 140f, 360f, 300f);
 
-		private static readonly List<Character> pendingPortalFollowers = new List<Character>();
-		private static bool portalTeleportInProgress;
+		private static int lastLoggedTamedCount = -1;
+		private static int lastLoggedFollowingCount = -1;
 
 		private static string lastTopLeftMessage = string.Empty;
 		private static float lastTopLeftMessageTime = -999f;
 		private static float lastEmptyHornMessageTime = -999f;
+
+		private static void LogDebug(string message)
+		{
+			CompanionHornPlugin.ModLogger?.LogInfo($"[CompanionHorn] {message}");
+		}
 
 		private static void SendNonRepetitiveMessage(Player player, string message, float minRepeatIntervalSeconds = 4f)
 		{
@@ -222,10 +243,7 @@ namespace CompanionHornAndPortalMod
 			}
 
 			EnsureHornPrefabBuilt();
-			if (clonedHornPrefab != null && !__instance.m_prefabs.Contains(clonedHornPrefab))
-			{
-				__instance.m_prefabs.Add(clonedHornPrefab);
-			}
+			RegisterHornInZNetScene(__instance);
 
 			if (ObjectDB.instance != null)
 			{
@@ -240,58 +258,117 @@ namespace CompanionHornAndPortalMod
 				return;
 			}
 
-			GameObject sourcePrefab = null;
-			if (ZNetScene.instance != null)
-			{
-				sourcePrefab = ZNetScene.instance.GetPrefab(SourceTankardPrefabName);
-			}
-
-			if (sourcePrefab == null && ObjectDB.instance != null)
-			{
-				sourcePrefab = ObjectDB.instance.GetItemPrefab(SourceTankardPrefabName);
-			}
-
-			if (sourcePrefab == null)
-			{
-				GameObject[] allObjects = Resources.FindObjectsOfTypeAll<GameObject>();
-				for (int i = 0; i < allObjects.Length; i++)
-				{
-					if (string.Equals(allObjects[i].name, SourceTankardPrefabName, StringComparison.OrdinalIgnoreCase))
-					{
-						sourcePrefab = allObjects[i];
-						break;
-					}
-				}
-			}
-
-			if (sourcePrefab == null)
+			if (ObjectDB.instance == null)
 			{
 				return;
 			}
 
-			clonedHornPrefab = UnityEngine.Object.Instantiate(sourcePrefab);
-			clonedHornPrefab.name = HornPrefabName;
-			UnityEngine.Object.DontDestroyOnLoad(clonedHornPrefab);
-
-			ItemDrop itemDrop = clonedHornPrefab.GetComponent<ItemDrop>();
-			if (itemDrop != null && itemDrop.m_itemData != null && itemDrop.m_itemData.m_shared != null)
+			GameObject sourcePrefab = FindHornSourcePrefab();
+			if (sourcePrefab == null)
 			{
-				var shared = itemDrop.m_itemData.m_shared;
-				shared.m_name = "$item_companion_horn";
-				shared.m_description = "Bal: módváltás. Jobb/nagy támadás: ételfoglalat és táska.";
-				shared.m_ammoType = string.Empty;
-				shared.m_maxStackSize = 1;
-				shared.m_blockPower = 0f;
-				shared.m_deflectionForce = 0f;
-				shared.m_timedBlockBonus = 1f;
-
-				if (shared.m_attack != null)
+				if (!loggedMissingSource)
 				{
-					shared.m_attack.m_attackStamina = 0f;
-					shared.m_attack.m_attackEitr = 0f;
-					shared.m_attack.m_attackRange = 0f;
+					loggedMissingSource = true;
+					CompanionHornPlugin.ModLogger?.LogWarning(
+						"[CompanionHorn] Source item prefab missing. Tried Tankard, TankardAnniversary, Tankard_dvergr, Club.");
+				}
+
+				return;
+			}
+
+			bool wasActive = sourcePrefab.activeSelf;
+			if (wasActive)
+			{
+				sourcePrefab.SetActive(false);
+			}
+
+			bool previousForceDisable = ZNetView.m_forceDisableInit;
+			ZNetView.m_forceDisableInit = true;
+			GameObject instance;
+			try
+			{
+				instance = UnityEngine.Object.Instantiate(sourcePrefab);
+			}
+			finally
+			{
+				ZNetView.m_forceDisableInit = previousForceDisable;
+				if (wasActive)
+				{
+					sourcePrefab.SetActive(true);
 				}
 			}
+
+			if (instance == null)
+			{
+				return;
+			}
+
+			instance.SetActive(false);
+			instance.name = HornPrefabName;
+			UnityEngine.Object.DontDestroyOnLoad(instance);
+
+			var extraBehaviours = instance.GetComponents<MonoBehaviour>();
+			for (int i = 0; i < extraBehaviours.Length; i++)
+			{
+				MonoBehaviour mb = extraBehaviours[i];
+				if (mb == null)
+				{
+					continue;
+				}
+
+				string typeName = mb.GetType().Name;
+				if (typeName.IndexOf("Tankard", StringComparison.OrdinalIgnoreCase) >= 0 ||
+					typeName.IndexOf("Consumable", StringComparison.OrdinalIgnoreCase) >= 0)
+				{
+					UnityEngine.Object.DestroyImmediate(mb);
+				}
+			}
+
+			ItemDrop itemDrop = instance.GetComponent<ItemDrop>();
+			if (itemDrop == null || itemDrop.m_itemData == null || itemDrop.m_itemData.m_shared == null)
+			{
+				UnityEngine.Object.Destroy(instance);
+				return;
+			}
+
+			ItemDrop.ItemData.SharedData shared = ShallowCopy(itemDrop.m_itemData.m_shared);
+			shared.m_attack = ShallowCopy(shared.m_attack);
+			shared.m_secondaryAttack = ShallowCopy(shared.m_secondaryAttack);
+			itemDrop.m_itemData.m_shared = shared;
+			itemDrop.m_itemData.m_dropPrefab = instance;
+			itemDrop.m_itemData.m_stack = 1;
+			itemDrop.m_itemData.m_quality = 1;
+
+			shared.m_name = HornNameToken;
+			shared.m_description = "Bal: módváltás. Jobb/nagy támadás: ételfoglalat és táska. Munkapad: 1 bronz + 1 szarvasbőr.";
+			shared.m_dlc = string.Empty;
+			shared.m_questItem = false;
+			shared.m_isDrink = false;
+			shared.m_ammoType = string.Empty;
+			shared.m_maxStackSize = 1;
+			shared.m_maxQuality = 1;
+			shared.m_food = 0f;
+			shared.m_foodStamina = 0f;
+			shared.m_foodEitr = 0f;
+			shared.m_blockPower = 0f;
+			shared.m_deflectionForce = 0f;
+			shared.m_timedBlockBonus = 1f;
+
+			if (!IsAttackItemType(shared.m_itemType))
+			{
+				shared.m_itemType = ItemDrop.ItemData.ItemType.OneHandedWeapon;
+				shared.m_animationState = ItemDrop.ItemData.AnimationState.OneHanded;
+			}
+
+			if (shared.m_attack != null)
+			{
+				shared.m_attack.m_attackStamina = 0f;
+				shared.m_attack.m_attackEitr = 0f;
+				shared.m_attack.m_attackRange = 0f;
+			}
+
+			clonedHornPrefab = instance;
+			CompanionHornPlugin.ModLogger?.LogInfo($"[CompanionHorn] Built prefab from {sourcePrefab.name}.");
 		}
 
 		private static void EnsureHornRegisteredInObjectDb(ObjectDB objectDb)
@@ -302,7 +379,14 @@ namespace CompanionHornAndPortalMod
 			}
 
 			EnsureHornPrefabBuilt();
+			RegisterHornLocalization();
 			if (clonedHornPrefab == null)
+			{
+				return;
+			}
+
+			ItemDrop hornItemDrop = clonedHornPrefab.GetComponent<ItemDrop>();
+			if (hornItemDrop == null || hornItemDrop.m_itemData == null || hornItemDrop.m_itemData.m_shared == null)
 			{
 				return;
 			}
@@ -312,36 +396,60 @@ namespace CompanionHornAndPortalMod
 				objectDb.m_items.Add(clonedHornPrefab);
 			}
 
-			Traverse dbTraverse = Traverse.Create(objectDb);
-			if (dbTraverse.Method("UpdateItemHashes").MethodExists())
+			int prefabHash = HornPrefabName.GetStableHashCode();
+			Dictionary<int, GameObject> itemByHash = Traverse.Create(objectDb)
+				.Field("m_itemByHash")
+				.GetValue<Dictionary<int, GameObject>>();
+			Dictionary<ItemDrop.ItemData.SharedData, GameObject> itemByData = Traverse.Create(objectDb)
+				.Field("m_itemByData")
+				.GetValue<Dictionary<ItemDrop.ItemData.SharedData, GameObject>>();
+			if (itemByHash != null)
 			{
-				dbTraverse.Method("UpdateItemHashes").GetValue();
+				itemByHash[prefabHash] = clonedHornPrefab;
+			}
+
+			if (itemByData != null)
+			{
+				itemByData[hornItemDrop.m_itemData.m_shared] = clonedHornPrefab;
+			}
+
+			if (ZNetScene.instance != null)
+			{
+				RegisterHornInZNetScene(ZNetScene.instance);
 			}
 
 			if (clonedHornRecipe == null)
 			{
 				GameObject bronzePrefab = objectDb.GetItemPrefab("Bronze");
 				GameObject deerHidePrefab = objectDb.GetItemPrefab("DeerHide");
-				if (bronzePrefab != null && deerHidePrefab != null)
+				ItemDrop bronzeItem = bronzePrefab != null ? bronzePrefab.GetComponent<ItemDrop>() : null;
+				ItemDrop deerHideItem = deerHidePrefab != null ? deerHidePrefab.GetComponent<ItemDrop>() : null;
+				if (bronzeItem == null || deerHideItem == null)
+				{
+					CompanionHornPlugin.ModLogger?.LogWarning(
+						$"[CompanionHorn] Recipe waiting for materials. Bronze={(bronzeItem != null)} DeerHide={(deerHideItem != null)}.");
+				}
+				else
 				{
 					Recipe recipe = ScriptableObject.CreateInstance<Recipe>();
 					recipe.name = HornRecipeName;
 					UnityEngine.Object.DontDestroyOnLoad(recipe);
-					recipe.m_item = clonedHornPrefab.GetComponent<ItemDrop>();
+					recipe.m_item = hornItemDrop;
 					recipe.m_amount = 1;
 					recipe.m_enabled = true;
+					recipe.m_minStationLevel = 1;
 					recipe.m_resources = new[]
 					{
 						new Piece.Requirement
 						{
-							m_resItem = bronzePrefab.GetComponent<ItemDrop>(),
+							m_resItem = bronzeItem,
 							m_amount = 1,
 							m_amountPerLevel = 0,
 							m_recover = true
 						},
 						new Piece.Requirement
 						{
-							m_resItem = deerHidePrefab.GetComponent<ItemDrop>(),
+							m_resItem = deerHideItem,
 							m_amount = 1,
 							m_amountPerLevel = 0,
 							m_recover = true
@@ -351,10 +459,222 @@ namespace CompanionHornAndPortalMod
 				}
 			}
 
-			if (clonedHornRecipe != null && !objectDb.m_recipes.Contains(clonedHornRecipe))
+			if (clonedHornRecipe == null)
+			{
+				return;
+			}
+
+			clonedHornRecipe.m_item = hornItemDrop;
+			clonedHornRecipe.m_enabled = true;
+			CraftingStation workbench = FindWorkbenchStation();
+			if (workbench != null)
+			{
+				clonedHornRecipe.m_craftingStation = workbench;
+				clonedHornRecipe.m_repairStation = workbench;
+			}
+
+			if (!objectDb.m_recipes.Contains(clonedHornRecipe))
 			{
 				objectDb.m_recipes.Add(clonedHornRecipe);
 			}
+
+			RefreshLocalPlayerRecipes();
+
+			bool lookupReady = objectDb.GetItemPrefab(HornPrefabName) != null;
+			if (!loggedHornReady && lookupReady && clonedHornRecipe.m_craftingStation != null)
+			{
+				loggedHornReady = true;
+				CompanionHornPlugin.ModLogger?.LogInfo(
+					$"[CompanionHorn] Recipe registered. Station={clonedHornRecipe.m_craftingStation.m_name}. Cost=1 Bronze + 1 DeerHide.");
+			}
+			else if (!loggedHornReady && lookupReady && ZNetScene.instance != null && clonedHornRecipe.m_craftingStation == null)
+			{
+				loggedHornReady = true;
+				CompanionHornPlugin.ModLogger?.LogWarning(
+					"[CompanionHorn] Recipe registered without workbench. It only shows at stations that list basic recipes.");
+			}
+		}
+
+		private static GameObject FindHornSourcePrefab()
+		{
+			for (int i = 0; i < HornSourcePrefabNames.Length; i++)
+			{
+				string prefabName = HornSourcePrefabNames[i];
+				GameObject found = null;
+				if (ZNetScene.instance != null)
+				{
+					found = ZNetScene.instance.GetPrefab(prefabName);
+				}
+
+				if (found == null && ObjectDB.instance != null)
+				{
+					found = ObjectDB.instance.GetItemPrefab(prefabName);
+				}
+
+				if (found == null)
+				{
+					GameObject[] allObjects = Resources.FindObjectsOfTypeAll<GameObject>();
+					for (int j = 0; j < allObjects.Length; j++)
+					{
+						GameObject candidate = allObjects[j];
+						if (candidate != null && string.Equals(candidate.name, prefabName, StringComparison.Ordinal))
+						{
+							found = candidate;
+							break;
+						}
+					}
+				}
+
+				if (found != null)
+				{
+					return found;
+				}
+			}
+
+			return null;
+		}
+
+		private static void RegisterHornInZNetScene(ZNetScene scene)
+		{
+			if (scene == null || clonedHornPrefab == null)
+			{
+				return;
+			}
+
+			if (!scene.m_prefabs.Contains(clonedHornPrefab))
+			{
+				scene.m_prefabs.Add(clonedHornPrefab);
+			}
+
+			Dictionary<int, GameObject> namedPrefabs = Traverse.Create(scene)
+				.Field("m_namedPrefabs")
+				.GetValue<Dictionary<int, GameObject>>();
+			if (namedPrefabs == null)
+			{
+				return;
+			}
+
+			namedPrefabs[HornPrefabName.GetStableHashCode()] = clonedHornPrefab;
+		}
+
+		private static CraftingStation FindWorkbenchStation()
+		{
+			GameObject workbenchPrefab = null;
+			if (ZNetScene.instance != null)
+			{
+				workbenchPrefab = ZNetScene.instance.GetPrefab(WorkbenchPrefabName);
+			}
+
+			if (workbenchPrefab == null)
+			{
+				ZNetScene[] scenes = Resources.FindObjectsOfTypeAll<ZNetScene>();
+				for (int i = 0; i < scenes.Length && workbenchPrefab == null; i++)
+				{
+					ZNetScene scene = scenes[i];
+					if (scene == null || scene.m_prefabs == null)
+					{
+						continue;
+					}
+
+					for (int j = 0; j < scene.m_prefabs.Count; j++)
+					{
+						GameObject prefab = scene.m_prefabs[j];
+						if (prefab != null && prefab.name == WorkbenchPrefabName)
+						{
+							workbenchPrefab = prefab;
+							break;
+						}
+					}
+				}
+			}
+
+			if (workbenchPrefab == null)
+			{
+				return null;
+			}
+
+			CraftingStation station = workbenchPrefab.GetComponent<CraftingStation>();
+			if (station == null)
+			{
+				station = workbenchPrefab.GetComponentInChildren<CraftingStation>(true);
+			}
+
+			return station;
+		}
+
+		private static void RegisterHornLocalization()
+		{
+			Type localizationType = AccessTools.TypeByName("Localization");
+			if (localizationType == null)
+			{
+				return;
+			}
+
+			// Read the field. The instance getter creates a new Localization, and its constructor calls SetupLanguage.
+			object localization = AccessTools.Field(localizationType, "m_instance")?.GetValue(null);
+			if (localization == null)
+			{
+				return;
+			}
+
+			System.Reflection.MethodInfo addWord = AccessTools.Method(localizationType, "AddWord");
+			addWord?.Invoke(localization, new object[] { "item_companion_horn", HornDisplayName });
+
+			if (localizationHooked)
+			{
+				return;
+			}
+
+			System.Reflection.FieldInfo languageChange = AccessTools.Field(localizationType, "OnLanguageChange");
+			if (languageChange == null)
+			{
+				return;
+			}
+
+			Action current = languageChange.GetValue(null) as Action;
+			Action handler = RegisterHornLocalization;
+			languageChange.SetValue(null, (Action)Delegate.Combine(current, handler));
+			localizationHooked = true;
+		}
+
+		private static void RefreshLocalPlayerRecipes()
+		{
+			Player player = Player.m_localPlayer;
+			if (player == null)
+			{
+				return;
+			}
+
+			System.Reflection.MethodInfo updateKnownRecipes = AccessTools.Method(typeof(Player), "UpdateKnownRecipesList");
+			if (updateKnownRecipes == null)
+			{
+				return;
+			}
+
+			updateKnownRecipes.Invoke(player, null);
+		}
+
+		private static bool IsAttackItemType(ItemDrop.ItemData.ItemType itemType)
+		{
+			return itemType == ItemDrop.ItemData.ItemType.OneHandedWeapon ||
+				itemType == ItemDrop.ItemData.ItemType.TwoHandedWeapon ||
+				itemType == ItemDrop.ItemData.ItemType.TwoHandedWeaponLeft ||
+				itemType == ItemDrop.ItemData.ItemType.Bow ||
+				itemType == ItemDrop.ItemData.ItemType.Torch ||
+				itemType == ItemDrop.ItemData.ItemType.Tool;
+		}
+
+		private static T ShallowCopy<T>(T source) where T : class
+		{
+			if (source == null)
+			{
+				return null;
+			}
+
+			System.Reflection.MethodInfo memberwiseClone = typeof(object).GetMethod(
+				"MemberwiseClone",
+				System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+			return (T)memberwiseClone.Invoke(source, null);
 		}
 
 		internal static bool OnHumanoidStartAttackPrefix(Humanoid __instance, object[] __args)
@@ -429,7 +749,7 @@ namespace CompanionHornAndPortalMod
 				: (item.m_shared != null ? item.m_shared.m_name : string.Empty);
 
 			return string.Equals(name, HornPrefabName, StringComparison.OrdinalIgnoreCase) ||
-				string.Equals(name, "$item_companion_horn", StringComparison.OrdinalIgnoreCase);
+				string.Equals(name, HornNameToken, StringComparison.OrdinalIgnoreCase);
 		}
 
 		private static ItemDrop.ItemData GetPlayerRightItem(Player player)
@@ -504,6 +824,11 @@ namespace CompanionHornAndPortalMod
 				int nextIndex = (Array.IndexOf(ModeOrder, current) + 1) % ModeOrder.Length;
 				nextMode = ModeOrder[nextIndex];
 				CreatureModes[id] = nextMode;
+
+				if (nextMode != CompanionBehaviorMode.Scout)
+				{
+					ScoutAuthorizedTargetIds.Remove(id);
+				}
 			}
 
 			string modeLabel = GetModeHungarianName(nextMode);
@@ -689,17 +1014,239 @@ namespace CompanionHornAndPortalMod
 					break;
 
 				case CompanionBehaviorMode.Scout:
-					if (distToPlayer > 16f)
-					{
-						Vector3 scoutPos = playerPos + player.transform.forward * 10f;
-						MoveAiTowards(ai, deltaSeconds, scoutPos, 0.5f, true);
-					}
+					ProcessScoutMode(player, creature, ai, aiTraverse, deltaSeconds, playerPos, distToPlayer);
 					break;
 
 				case CompanionBehaviorMode.Aggressive:
 				default:
 					break;
 			}
+		}
+
+		private static void ProcessScoutMode(
+			Player player,
+			Character scout,
+			MonsterAI ai,
+			Traverse aiTraverse,
+			float deltaSeconds,
+			Vector3 playerPos,
+			float distToPlayer)
+		{
+			int scoutId = scout.GetInstanceID();
+			float now = Time.time;
+
+			ScanForStrongOrStarredEnemies(player, scout, scoutId, now);
+
+			Character authorizedTarget = ResolveScoutAuthorizedTarget(scoutId);
+			if (authorizedTarget != null)
+			{
+				SetAiTargetCreature(ai, authorizedTarget);
+				return;
+			}
+
+			SetAiTargetCreature(ai, null);
+			if (aiTraverse.Field("m_fleeing").FieldExists())
+			{
+				aiTraverse.Field("m_fleeing").SetValue(false);
+			}
+
+			Character nearestEnemy = FindNearestHostileCharacter(scout.transform.position, ScoutEvadeDistanceMeters);
+			if (nearestEnemy != null)
+			{
+				Vector3 awayDir = scout.transform.position - nearestEnemy.transform.position;
+				awayDir.y = 0f;
+				if (awayDir.sqrMagnitude < 0.001f)
+				{
+					awayDir = scout.transform.position - playerPos;
+					awayDir.y = 0f;
+				}
+				if (awayDir.sqrMagnitude < 0.001f)
+				{
+					awayDir = scout.transform.forward;
+				}
+				awayDir.Normalize();
+
+				Vector3 evadePos = scout.transform.position + awayDir * 5.5f;
+				if (Vector3.Distance(evadePos, playerPos) > ScoutScanRadiusMeters)
+				{
+					evadePos = playerPos + (evadePos - playerPos).normalized * ScoutScanRadiusMeters;
+				}
+
+				MoveAiTowards(ai, deltaSeconds, evadePos, 0.8f, true);
+				return;
+			}
+
+			if (distToPlayer > 16f)
+			{
+				Vector3 scoutPos = playerPos + player.transform.forward * 10f;
+				MoveAiTowards(ai, deltaSeconds, scoutPos, 0.5f, true);
+			}
+		}
+
+		private static void ScanForStrongOrStarredEnemies(Player player, Character scout, int scoutId, float now)
+		{
+			if (!ScoutSeenEnemies.TryGetValue(scoutId, out Dictionary<int, float> seenMap))
+			{
+				seenMap = new Dictionary<int, float>();
+				ScoutSeenEnemies[scoutId] = seenMap;
+			}
+
+			List<int> expiredEnemyIds = null;
+			foreach (var kvp in seenMap)
+			{
+				if (now - kvp.Value >= ScoutEnemyMemorySeconds)
+				{
+					if (expiredEnemyIds == null)
+					{
+						expiredEnemyIds = new List<int>();
+					}
+					expiredEnemyIds.Add(kvp.Key);
+				}
+			}
+
+			if (expiredEnemyIds != null)
+			{
+				for (int i = 0; i < expiredEnemyIds.Count; i++)
+				{
+					seenMap.Remove(expiredEnemyIds[i]);
+				}
+			}
+
+			List<Character> all = Character.GetAllCharacters();
+			if (all == null)
+			{
+				return;
+			}
+
+			Vector3 scoutPos = scout.transform.position;
+			for (int i = 0; i < all.Count; i++)
+			{
+				Character candidate = all[i];
+				if (candidate == null || candidate.IsDead() || candidate.IsPlayer())
+				{
+					continue;
+				}
+
+				if (!IsHostileToFollower(candidate))
+				{
+					continue;
+				}
+
+				if (!IsStarredOrStrongEnemy(candidate))
+				{
+					continue;
+				}
+
+				float dist = Vector3.Distance(scoutPos, candidate.transform.position);
+				if (dist > ScoutScanRadiusMeters)
+				{
+					continue;
+				}
+
+				int enemyId = candidate.GetInstanceID();
+				if (seenMap.ContainsKey(enemyId))
+				{
+					continue;
+				}
+
+				seenMap[enemyId] = now;
+
+				string scoutName = GetDisplayName(scout);
+				string enemyName = GetDisplayName(candidate);
+				string starPrefix = candidate.GetLevel() > 1 ? $"{candidate.GetLevel() - 1}★ " : string.Empty;
+
+				SendNonRepetitiveMessage(player, $"{scoutName} felderítette: {starPrefix}{enemyName}", 4f);
+			}
+		}
+
+		private static Character ResolveScoutAuthorizedTarget(int scoutId)
+		{
+			if (!ScoutAuthorizedTargetIds.TryGetValue(scoutId, out int targetId))
+			{
+				return null;
+			}
+
+			List<Character> all = Character.GetAllCharacters();
+			if (all != null)
+			{
+				for (int i = 0; i < all.Count; i++)
+				{
+					Character c = all[i];
+					if (c != null && !c.IsDead() && c.GetInstanceID() == targetId)
+					{
+						return c;
+					}
+				}
+			}
+
+			ScoutAuthorizedTargetIds.Remove(scoutId);
+			return null;
+		}
+
+		private static Character FindNearestHostileCharacter(Vector3 origin, float maxRadius)
+		{
+			List<Character> all = Character.GetAllCharacters();
+			if (all == null)
+			{
+				return null;
+			}
+
+			Character best = null;
+			float bestDist = maxRadius;
+
+			for (int i = 0; i < all.Count; i++)
+			{
+				Character c = all[i];
+				if (c == null || c.IsDead() || c.IsPlayer() || !IsHostileToFollower(c))
+				{
+					continue;
+				}
+
+				float dist = Vector3.Distance(origin, c.transform.position);
+				if (dist <= bestDist)
+				{
+					bestDist = dist;
+					best = c;
+				}
+			}
+
+			return best;
+		}
+
+		private static bool IsHostileToFollower(Character candidate)
+		{
+			if (candidate == null || candidate.IsPlayer())
+			{
+				return false;
+			}
+
+			Tameable tameable = candidate.GetComponent<Tameable>();
+			if (tameable != null && tameable.IsTamed())
+			{
+				return false;
+			}
+
+			return candidate.m_faction != Character.Faction.Players;
+		}
+
+		private static bool IsStarredOrStrongEnemy(Character enemy)
+		{
+			if (enemy == null)
+			{
+				return false;
+			}
+
+			if (enemy.GetLevel() > 1)
+			{
+				return true;
+			}
+
+			if (enemy.IsBoss() || enemy.GetMaxHealth() >= StrongEnemyHealthThreshold)
+			{
+				return true;
+			}
+
+			return false;
 		}
 
 		private static void TryConsumeFoodFromHornForCreature(Player player, Character creature, ItemDrop.ItemData horn)
@@ -853,87 +1400,71 @@ namespace CompanionHornAndPortalMod
 			}
 		}
 
-		internal static void OnPlayerTeleportToPrefix(Player __instance)
+		internal static void OnCharacterDamagePostfix(Character __instance, HitData hit)
 		{
-			if (__instance == null || __instance != Player.m_localPlayer || portalTeleportInProgress)
+			if (__instance == null || hit == null)
 			{
 				return;
 			}
 
-			pendingPortalFollowers.Clear();
-			List<Character> followers = GetFollowingTamedCreatures(__instance);
-			Vector3 origin = __instance.transform.position;
-
-			for (int i = 0; i < followers.Count; i++)
+			Player localPlayer = Player.m_localPlayer;
+			if (localPlayer == null)
 			{
-				Character c = followers[i];
-				if (Vector3.Distance(c.transform.position, origin) <= PortalGatherRadiusMeters)
+				return;
+			}
+
+			Character attacker = hit.GetAttacker();
+			if (attacker == null)
+			{
+				return;
+			}
+
+			if (attacker == localPlayer && __instance != localPlayer && IsHostileToFollower(__instance))
+			{
+				int enemyId = __instance.GetInstanceID();
+				List<Character> followers = GetFollowingTamedCreatures(localPlayer);
+
+				for (int i = 0; i < followers.Count; i++)
 				{
-					pendingPortalFollowers.Add(c);
-				}
-			}
+					Character follower = followers[i];
+					int followerId = follower.GetInstanceID();
+					CompanionBehaviorMode mode = CreatureModes.TryGetValue(followerId, out CompanionBehaviorMode m)
+						? m
+						: CompanionBehaviorMode.Aggressive;
 
-			if (pendingPortalFollowers.Count > 0)
-			{
-				portalTeleportInProgress = true;
-			}
-		}
-
-		internal static void OnPlayerTeleportToPostfix(Player __instance, bool __result)
-		{
-			if (!portalTeleportInProgress)
-			{
-				return;
-			}
-
-			if (__instance == null || __instance != Player.m_localPlayer || !__result)
-			{
-				portalTeleportInProgress = false;
-				pendingPortalFollowers.Clear();
-				return;
-			}
-
-			if (CompanionHornAndPortalPlugin.Instance != null)
-			{
-				CompanionHornAndPortalPlugin.Instance.StartCoroutine(PlacePortalFollowersAfterArrival(__instance));
-			}
-			else
-			{
-				portalTeleportInProgress = false;
-				pendingPortalFollowers.Clear();
-			}
-		}
-
-		private static IEnumerator PlacePortalFollowersAfterArrival(Player player)
-		{
-			yield return new WaitForSeconds(0.5f);
-
-			if (player != null && !player.IsDead())
-			{
-				Vector3 baseDest = player.transform.position - player.transform.forward * 2.5f + Vector3.up * 0.5f;
-				int movedCount = 0;
-
-				for (int i = 0; i < pendingPortalFollowers.Count; i++)
-				{
-					Character follower = pendingPortalFollowers[i];
-					if (follower == null || follower.IsDead())
+					if (mode == CompanionBehaviorMode.Heel || mode == CompanionBehaviorMode.Eat)
 					{
 						continue;
 					}
 
-					Vector3 offset = new Vector3((i % 3 - 1) * 1.3f, 0.2f, (i / 3) * -1.3f);
-					TeleportCharacterToPosition(follower, baseDest + offset);
-					movedCount++;
-				}
+					if (mode == CompanionBehaviorMode.Scout)
+					{
+						ScoutAuthorizedTargetIds[followerId] = enemyId;
+					}
 
-				if (movedCount > 0)
-				{
-					SendNonRepetitiveMessage(player, $"{movedCount} követő átjött a térkapun", 5f);
+					MonsterAI ai = follower.GetComponent<MonsterAI>();
+					if (ai != null)
+					{
+						SetAiTargetCreature(ai, __instance);
+					}
 				}
+				return;
 			}
 
-			pendingPortalFollowers.Clear();
-			portalTeleportInProgress = false;
+			int damagedId = __instance.GetInstanceID();
+			if (CreatureModes.TryGetValue(damagedId, out CompanionBehaviorMode damagedMode) &&
+				damagedMode == CompanionBehaviorMode.Scout &&
+				attacker != localPlayer &&
+				!attacker.IsPlayer() &&
+				IsHostileToFollower(attacker))
+			{
+				ScoutAuthorizedTargetIds[damagedId] = attacker.GetInstanceID();
+				MonsterAI ai = __instance.GetComponent<MonsterAI>();
+				if (ai != null)
+				{
+					SetAiTargetCreature(ai, attacker);
+				}
+			}
 		}
 
 		internal static void DrawHornSocketWindow()
@@ -963,14 +1494,14 @@ namespace CompanionHornAndPortalMod
 		{
 			TryGetHornFoodData(horn, out string foodPrefab, out int count, out float foodHp, out float foodStamina, out float foodEitr);
 
-			GUILayout.Label($"Foglalat: {(string.IsNullOrEmpty(foodPrefab) || count <= 0 ? "Üres" : $"{foodPrefab} x{count}")}");
+			GUILayout.Label($"Foglalat: {(string.IsNullOrEmpty(foodPrefab) || count <= 0 ? "Üres" : $"{foodPrefab} {count}/{MaxHornFoodCapacity}")}");
 			if (count > 0)
 			{
 				GUILayout.Label($"Értékek: HP {foodHp:0} | Sta {foodStamina:0} | Eitr {foodEitr:0}");
 			}
 
 			GUILayout.Space(8f);
-			GUILayout.Label("Táskában lévő ételek (1 db betétele):");
+			GUILayout.Label($"Táskában lévő ételek (max {FoodBatchSize} db/kattintás, limit {MaxHornFoodCapacity}):");
 
 			Inventory inv = player.GetInventory();
 			List<ItemDrop.ItemData> items = inv != null ? inv.GetAllItems() : null;
@@ -988,12 +1519,15 @@ namespace CompanionHornAndPortalMod
 
 					foundAnyFood = true;
 					string prefabName = item.m_dropPrefab != null ? item.m_dropPrefab.name : item.m_shared.m_name;
-					string label = $"{prefabName} ({item.m_stack}) [+{item.m_shared.m_food:0} HP]";
+					int allowedBatch = CalculateBatchDepositAmount(horn, item, prefabName);
+					string label = $"{prefabName} ({item.m_stack}) [+{item.m_shared.m_food:0} HP] -> +{allowedBatch}";
 
+					GUI.enabled = allowedBatch > 0;
 					if (GUILayout.Button(label))
 					{
-						DepositOneFoodToHorn(player, inv, item, horn, prefabName);
+						DepositBatchFoodToHorn(player, inv, item, horn, prefabName);
 					}
+					GUI.enabled = true;
 				}
 			}
 
@@ -1017,29 +1551,135 @@ namespace CompanionHornAndPortalMod
 			GUI.DragWindow(new Rect(0f, 0f, 10000f, 24f));
 		}
 
-		private static void DepositOneFoodToHorn(
+		private static int CalculateBatchDepositAmount(ItemDrop.ItemData horn, ItemDrop.ItemData foodItem, string prefabName)
+		{
+			if (foodItem == null || foodItem.m_stack <= 0)
+			{
+				return 0;
+			}
+
+			TryGetHornFoodData(horn, out string currentPrefab, out int currentCount, out _, out _, out _);
+			bool isSameFood = currentCount > 0 &&
+				!string.IsNullOrEmpty(currentPrefab) &&
+				string.Equals(currentPrefab, prefabName, StringComparison.OrdinalIgnoreCase);
+
+			int existingInHorn = isSameFood ? currentCount : 0;
+			int freeCapacity = Math.Max(0, MaxHornFoodCapacity - existingInHorn);
+			if (freeCapacity <= 0)
+			{
+				return 0;
+			}
+
+			return Math.Min(FoodBatchSize, Math.Min(foodItem.m_stack, freeCapacity));
+		}
+
+		private static void DepositBatchFoodToHorn(
 			Player player,
 			Inventory inv,
 			ItemDrop.ItemData foodItem,
 			ItemDrop.ItemData horn,
 			string prefabName)
 		{
+			if (player == null || inv == null || foodItem == null || horn == null)
+			{
+				return;
+			}
+
 			TryGetHornFoodData(horn, out string currentPrefab, out int currentCount, out float currentHp, out float currentSta, out float currentEitr);
 
-			if (currentCount > 0 && !string.IsNullOrEmpty(currentPrefab) &&
-				!string.Equals(currentPrefab, prefabName, StringComparison.OrdinalIgnoreCase))
+			bool isSwitchingFood = currentCount > 0 &&
+				!string.IsNullOrEmpty(currentPrefab) &&
+				!string.Equals(currentPrefab, prefabName, StringComparison.OrdinalIgnoreCase);
+
+			if (isSwitchingFood)
 			{
-				WithdrawOneFoodFromHorn(player, inv, horn, currentPrefab, currentCount, currentHp, currentSta, currentEitr);
-				TryGetHornFoodData(horn, out currentPrefab, out currentCount, out currentHp, out currentSta, out currentEitr);
+				if (!TryReturnAllFoodToInventory(player, inv, horn, currentPrefab, currentCount, currentHp, currentSta, currentEitr))
+				{
+					SendNonRepetitiveMessage(player, "Nincs elég hely a táskában a meglévő étel kivételéhez", 4f);
+					return;
+				}
+
+				currentCount = 0;
+			}
+
+			int freeCapacity = Math.Max(0, MaxHornFoodCapacity - currentCount);
+			int amountToDeposit = Math.Min(FoodBatchSize, Math.Min(foodItem.m_stack, freeCapacity));
+			if (amountToDeposit <= 0)
+			{
+				SendNonRepetitiveMessage(player, $"A kürt megtelt (max {MaxHornFoodCapacity} db)", 3f);
+				return;
 			}
 
 			float hp = foodItem.m_shared.m_food;
 			float stamina = foodItem.m_shared.m_foodStamina;
 			float eitr = foodItem.m_shared.m_foodEitr;
 
-			inv.RemoveItem(foodItem, 1);
-			SetHornFoodData(horn, prefabName, currentCount + 1, hp, stamina, eitr);
-			SendNonRepetitiveMessage(player, $"Betéve a kürtbe: {prefabName}", 2f);
+			inv.RemoveItem(foodItem, amountToDeposit);
+			int nextCount = currentCount + amountToDeposit;
+			SetHornFoodData(horn, prefabName, nextCount, hp, stamina, eitr);
+
+			string msg = isSwitchingFood
+				? $"Kicserélve: {prefabName} +{amountToDeposit} db ({nextCount}/{MaxHornFoodCapacity})"
+				: $"Betéve: {prefabName} +{amountToDeposit} db ({nextCount}/{MaxHornFoodCapacity})";
+
+			SendNonRepetitiveMessage(player, msg, 2f);
+		}
+
+		private static bool TryReturnAllFoodToInventory(
+			Player player,
+			Inventory inv,
+			ItemDrop.ItemData horn,
+			string foodPrefab,
+			int count,
+			float foodHp,
+			float foodStamina,
+			float foodEitr)
+		{
+			if (count <= 0 || string.IsNullOrEmpty(foodPrefab) || inv == null || ObjectDB.instance == null)
+			{
+				return true;
+			}
+
+			GameObject prefab = ObjectDB.instance.GetItemPrefab(foodPrefab);
+			if (prefab == null)
+			{
+				return false;
+			}
+
+			ItemDrop itemDrop = prefab.GetComponent<ItemDrop>();
+			if (itemDrop == null || itemDrop.m_itemData == null)
+			{
+				return false;
+			}
+
+			int maxStack = Math.Max(1, itemDrop.m_itemData.m_shared.m_maxStackSize);
+			int remainingToReturn = count;
+			List<ItemDrop.ItemData> addedClones = new List<ItemDrop.ItemData>();
+
+			while (remainingToReturn > 0)
+			{
+				int chunk = Math.Min(remainingToReturn, maxStack);
+				ItemDrop.ItemData clone = itemDrop.m_itemData.Clone();
+				clone.m_stack = chunk;
+
+				if (!inv.AddItem(clone))
+				{
+					for (int i = 0; i < addedClones.Count; i++)
+					{
+						inv.RemoveItem(addedClones[i]);
+					}
+
+					int stillInHorn = count - (count - remainingToReturn);
+					SetHornFoodData(horn, foodPrefab, stillInHorn, foodHp, foodStamina, foodEitr);
+					return false;
+				}
+
+				addedClones.Add(clone);
+				remainingToReturn -= chunk;
+			}
+
+			ClearHornFoodData(horn);
+			return true;
 		}
 
 		private static void WithdrawOneFoodFromHorn(
@@ -1175,6 +1815,7 @@ namespace CompanionHornAndPortalMod
 				return result;
 			}
 
+			int tamedCount = 0;
 			for (int i = 0; i < all.Count; i++)
 			{
 				Character c = all[i];
@@ -1189,11 +1830,20 @@ namespace CompanionHornAndPortalMod
 					continue;
 				}
 
+				tamedCount++;
 				MonsterAI ai = c.GetComponent<MonsterAI>();
-				if (ai != null && ai.GetFollowTarget() == player.gameObject)
+				GameObject followTarget = ai != null ? ai.GetFollowTarget() : null;
+				if (followTarget == player.gameObject)
 				{
 					result.Add(c);
 				}
+			}
+
+			if (tamedCount != lastLoggedTamedCount || result.Count != lastLoggedFollowingCount)
+			{
+				lastLoggedTamedCount = tamedCount;
+				lastLoggedFollowingCount = result.Count;
+				LogDebug($"GetFollowingTamedCreatures: totalCharacters={all.Count}, tamed={tamedCount}, following={result.Count}");
 			}
 
 			return result;
@@ -1225,22 +1875,6 @@ namespace CompanionHornAndPortalMod
 			{
 				traverse.Method("MoveTo", new object[] { deltaTime, targetPos, priority, run }).GetValue();
 			}
-		}
-
-		private static void TeleportCharacterToPosition(Character character, Vector3 destination)
-		{
-			ZNetView netView = character.GetComponent<ZNetView>();
-			if (netView != null && netView.IsValid())
-			{
-				netView.ClaimOwnership();
-				ZDO zdo = netView.GetZDO();
-				if (zdo != null)
-				{
-					zdo.SetPosition(destination);
-				}
-			}
-
-			character.transform.position = destination;
 		}
 
 		private static string GetDisplayName(Character c)

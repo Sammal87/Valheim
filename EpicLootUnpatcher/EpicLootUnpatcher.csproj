@@ -26,6 +26,9 @@
     <Reference Include="UnityEngine.IMGUIModule">
       <HintPath>..\..\..\Games\Valheim.REPACK-KaOs\valheim_Data\Managed\UnityEngine.IMGUIModule.dll</HintPath>
     </Reference>
+    <Reference Include="UnityEngine.PhysicsModule">
+      <HintPath>..\..\..\Games\Valheim.REPACK-KaOs\valheim_Data\Managed\UnityEngine.PhysicsModule.dll</HintPath>
+    </Reference>
     <Reference Include="UnityEngine.UI">
       <HintPath>D:\Games\Valheim.REPACK-KaOs\valheim_Data\Managed\UnityEngine.UI.dll</HintPath>
     </Reference>
