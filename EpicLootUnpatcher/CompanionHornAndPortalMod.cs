@@ -14,7 +14,7 @@ namespace CompanionHornMod
 	{
 		public const string PluginGuid = "com.gabyl.valheim.companionhorn";
 		public const string PluginName = "Companion Horn";
-		public const string PluginVersion = "1.0.15";
+		public const string PluginVersion = "1.0.16";
 
 		internal static ManualLogSource ModLogger { get; private set; }
 		internal static CompanionHornPlugin Instance { get; private set; }
@@ -151,9 +151,9 @@ namespace CompanionHornMod
 
 		private static readonly string[] HornSourcePrefabNames =
 		{
+			"TankardAnniversary",
 			"Tankard",
-			"Tankard_dvergr",
-			"Club"
+			"Tankard_dvergr"
 		};
 
 		private const string CustomDataFoodPrefabKey = "CompanionHorn_FoodPrefab";
@@ -166,6 +166,9 @@ namespace CompanionHornMod
 
 		private const float BuffDurationSeconds = 600f;
 		private const float BehaviorTickSeconds = 0.5f;
+		private const float ModeApplyDelaySeconds = 3f;
+		private const float HeelTeleportDelaySeconds = 15f;
+		private const float HeelArriveDistanceMeters = 2.5f;
 		private const float EmptyFoodMessageCooldownSeconds = 15f;
 
 		private const float ScoutScanRadiusMeters = 20f;
@@ -183,6 +186,9 @@ namespace CompanionHornMod
 		};
 
 		private static readonly Dictionary<int, CompanionBehaviorMode> CreatureModes = new Dictionary<int, CompanionBehaviorMode>();
+		private static readonly Dictionary<int, CompanionBehaviorMode> PendingModes = new Dictionary<int, CompanionBehaviorMode>();
+		private static readonly Dictionary<int, float> PendingModeReadyTimes = new Dictionary<int, float>();
+		private static readonly Dictionary<int, float> HeelOutOfRangeSince = new Dictionary<int, float>();
 		private static readonly Dictionary<int, ActiveFoodBuffState> ActiveBuffs = new Dictionary<int, ActiveFoodBuffState>();
 		private static readonly Dictionary<int, float> BaseMaxHealths = new Dictionary<int, float>();
 		private static readonly Dictionary<int, float> BaseRunSpeeds = new Dictionary<int, float>();
@@ -281,7 +287,7 @@ namespace CompanionHornMod
 				{
 					loggedMissingSource = true;
 					CompanionHornPlugin.ModLogger?.LogWarning(
-						"[CompanionHorn] Source item prefab missing. Tried Tankard, TankardAnniversary, Tankard_dvergr, Club.");
+						"[CompanionHorn] Source item prefab missing. Tried TankardAnniversary, Tankard, Tankard_dvergr.");
 				}
 
 				return;
@@ -1112,30 +1118,94 @@ namespace CompanionHornMod
 				return;
 			}
 
+			float readyAt = Time.time + ModeApplyDelaySeconds;
 			CompanionBehaviorMode nextMode = CompanionBehaviorMode.Aggressive;
 			for (int i = 0; i < followers.Count; i++)
 			{
 				int id = followers[i].GetInstanceID();
-				CompanionBehaviorMode current = CreatureModes.TryGetValue(id, out CompanionBehaviorMode existing)
-					? existing
-					: CompanionBehaviorMode.Aggressive;
+				CompanionBehaviorMode current = PendingModes.TryGetValue(id, out CompanionBehaviorMode pending)
+					? pending
+					: (CreatureModes.TryGetValue(id, out CompanionBehaviorMode active)
+						? active
+						: CompanionBehaviorMode.Aggressive);
 
 				int nextIndex = (Array.IndexOf(ModeOrder, current) + 1) % ModeOrder.Length;
 				nextMode = ModeOrder[nextIndex];
-				CreatureModes[id] = nextMode;
-
-				if (nextMode != CompanionBehaviorMode.Scout)
-				{
-					ScoutAuthorizedTargetIds.Remove(id);
-				}
+				PendingModes[id] = nextMode;
+				PendingModeReadyTimes[id] = readyAt;
 			}
 
 			string modeLabel = GetModeHungarianName(nextMode);
 			string summary = followers.Count > 1
-				? $"Kürtszó: {modeLabel} ({followers.Count} állat)"
-				: $"Kürtszó: {modeLabel}";
+				? $"Kürtszó: {modeLabel} ({followers.Count} állat, 3 mp múlva)"
+				: $"Kürtszó: {modeLabel} (3 mp múlva)";
 
-			SendNonRepetitiveMessage(player, summary, 2f);
+			SendNonRepetitiveMessage(player, summary, 0.4f);
+		}
+
+		private static void ApplyPendingModes(Player player)
+		{
+			if (PendingModeReadyTimes.Count == 0)
+			{
+				return;
+			}
+
+			float now = Time.time;
+			List<int> readyIds = null;
+			foreach (KeyValuePair<int, float> pair in PendingModeReadyTimes)
+			{
+				if (now < pair.Value)
+				{
+					continue;
+				}
+
+				if (readyIds == null)
+				{
+					readyIds = new List<int>();
+				}
+
+				readyIds.Add(pair.Key);
+			}
+
+			if (readyIds == null)
+			{
+				return;
+			}
+
+			CompanionBehaviorMode appliedMode = CompanionBehaviorMode.Aggressive;
+			bool appliedAny = false;
+			for (int i = 0; i < readyIds.Count; i++)
+			{
+				int id = readyIds[i];
+				PendingModeReadyTimes.Remove(id);
+				if (!PendingModes.TryGetValue(id, out CompanionBehaviorMode mode))
+				{
+					continue;
+				}
+
+				PendingModes.Remove(id);
+				CompanionBehaviorMode previous = CreatureModes.TryGetValue(id, out CompanionBehaviorMode existing)
+					? existing
+					: CompanionBehaviorMode.Aggressive;
+				CreatureModes[id] = mode;
+				appliedMode = mode;
+				appliedAny = true;
+
+				if (mode != CompanionBehaviorMode.Scout)
+				{
+					ScoutAuthorizedTargetIds.Remove(id);
+				}
+
+				if (mode != CompanionBehaviorMode.Heel || previous != CompanionBehaviorMode.Heel)
+				{
+					HeelOutOfRangeSince.Remove(id);
+				}
+			}
+
+			if (appliedAny && player != null)
+			{
+				SendNonRepetitiveMessage(player, $"Érvényes: {GetModeHungarianName(appliedMode)}", 1f);
+			}
 		}
 
 		private static string GetModeHungarianName(CompanionBehaviorMode mode)
@@ -1169,6 +1239,8 @@ namespace CompanionHornMod
 			{
 				hornContainer.transform.position = __instance.transform.position;
 			}
+
+			ApplyPendingModes(__instance);
 
 			behaviorElapsed += Time.fixedDeltaTime;
 			if (behaviorElapsed < BehaviorTickSeconds)
@@ -1302,7 +1374,27 @@ namespace CompanionHornMod
 						aiTraverse.Field("m_fleeing").SetValue(false);
 					}
 
-					if (distToPlayer > 2.5f)
+					if (mode == CompanionBehaviorMode.Heel && distToPlayer > HeelArriveDistanceMeters)
+					{
+						int heelId = creature.GetInstanceID();
+						if (!HeelOutOfRangeSince.TryGetValue(heelId, out float outSince))
+						{
+							HeelOutOfRangeSince[heelId] = Time.time;
+						}
+						else if (Time.time - outSince >= HeelTeleportDelaySeconds)
+						{
+							TeleportFollowerBesidePlayer(creature, player);
+							HeelOutOfRangeSince.Remove(heelId);
+							SendNonRepetitiveMessage(player, $"{GetDisplayName(creature)} lábhoz teleportált", 1f);
+							break;
+						}
+					}
+					else if (mode == CompanionBehaviorMode.Heel)
+					{
+						HeelOutOfRangeSince.Remove(creature.GetInstanceID());
+					}
+
+					if (distToPlayer > HeelArriveDistanceMeters)
 					{
 						Vector3 heelPos = playerPos - player.transform.forward * 2.2f;
 						MoveAiTowards(ai, deltaSeconds, heelPos, 0.7f, distToPlayer > 7f);
@@ -1905,6 +1997,50 @@ namespace CompanionHornMod
 			if (traverse.Field("m_targetCreature").FieldExists())
 			{
 				traverse.Field("m_targetCreature").SetValue(target);
+			}
+		}
+
+		private static void TeleportFollowerBesidePlayer(Character creature, Player player)
+		{
+			if (creature == null || player == null)
+			{
+				return;
+			}
+
+			Vector3 forward = player.transform.forward;
+			forward.y = 0f;
+			if (forward.sqrMagnitude < 0.01f)
+			{
+				forward = Vector3.forward;
+			}
+
+			forward.Normalize();
+			Vector3 right = Vector3.Cross(Vector3.up, forward);
+			float side = ((creature.GetInstanceID() & 1) == 0) ? 1.2f : -1.2f;
+			Vector3 destination = player.transform.position - forward * 1.6f + right * side;
+			destination.y = player.transform.position.y;
+
+			ZNetView netView = creature.GetComponent<ZNetView>();
+			if (netView != null && netView.IsValid())
+			{
+				if (!netView.IsOwner())
+				{
+					netView.ClaimOwnership();
+				}
+
+				if (netView.GetZDO() != null)
+				{
+					netView.GetZDO().SetPosition(destination);
+				}
+			}
+
+			creature.transform.position = destination;
+			Rigidbody body = creature.GetComponent<Rigidbody>();
+			if (body != null)
+			{
+				body.position = destination;
+				body.linearVelocity = Vector3.zero;
+				body.angularVelocity = Vector3.zero;
 			}
 		}
 
