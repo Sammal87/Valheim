@@ -14,7 +14,7 @@ namespace CompanionHornMod
 	{
 		public const string PluginGuid = "com.gabyl.valheim.companionhorn";
 		public const string PluginName = "Companion Horn";
-		public const string PluginVersion = "1.0.16";
+		public const string PluginVersion = "1.0.17";
 
 		internal static ManualLogSource ModLogger { get; private set; }
 		internal static CompanionHornPlugin Instance { get; private set; }
@@ -1665,6 +1665,14 @@ namespace CompanionHornMod
 				return;
 			}
 
+			bool hasBuff = ActiveBuffs.TryGetValue(id, out ActiveFoodBuffState existingBuff) && existingBuff.RemainingSeconds > 0f;
+			Tameable tameable = creature.GetComponent<Tameable>();
+			bool hungry = tameable != null && tameable.IsHungry();
+			if (!hungry && hasBuff)
+			{
+				return;
+			}
+
 			LastEatAttemptTimes[id] = now;
 
 			int remainingCount = count - 1;
@@ -1677,17 +1685,46 @@ namespace CompanionHornMod
 				SetHornFoodData(horn, foodPrefab, remainingCount, foodHp, foodStamina, foodEitr);
 			}
 
-			ApplySolidFoodBuff(creature, foodHp, foodStamina, foodEitr);
+			MarkCreatureFed(creature);
+			ApplySolidFoodBuff(creature, foodHp, foodStamina, foodEitr, out float bonusMaxHp, out float speedPercent, out float frostDamage);
 
 			string creatureName = GetDisplayName(creature);
-			string message = remainingCount > 0
-				? $"{creatureName} evett (10p buff, maradt: {remainingCount})"
-				: $"{creatureName} evett (10p buff, kürt kiürült)";
-
-			SendNonRepetitiveMessage(player, message, 3f);
+			string remaining = remainingCount > 0 ? $"maradt: {remainingCount}" : "kürt kiürült";
+			SendNonRepetitiveMessage(
+				player,
+				$"{creatureName} evett: +{bonusMaxHp:0} max HP, +{speedPercent:0}% sebesség, +{frostDamage:0} fagy ({remaining})",
+				0f);
 		}
 
-		private static void ApplySolidFoodBuff(Character creature, float foodHp, float foodStamina, float foodEitr)
+		private static void MarkCreatureFed(Character creature)
+		{
+			if (creature == null || ZNet.instance == null)
+			{
+				return;
+			}
+
+			ZNetView netView = creature.GetComponent<ZNetView>();
+			if (netView == null || !netView.IsValid() || netView.GetZDO() == null)
+			{
+				return;
+			}
+
+			if (!netView.IsOwner())
+			{
+				netView.ClaimOwnership();
+			}
+
+			netView.GetZDO().Set(ZDOVars.s_tameLastFeeding, ZNet.instance.GetTime().Ticks);
+		}
+
+		private static void ApplySolidFoodBuff(
+			Character creature,
+			float foodHp,
+			float foodStamina,
+			float foodEitr,
+			out float bonusMaxHp,
+			out float speedPercent,
+			out float frostDamage)
 		{
 			int id = creature.GetInstanceID();
 
@@ -1707,12 +1744,13 @@ namespace CompanionHornMod
 			}
 
 			float baseMaxHp = BaseMaxHealths[id];
-			float bonusMaxHp = Mathf.Max(0f, foodHp * 1.5f);
+			bonusMaxHp = Mathf.Max(0f, foodHp * 1.5f);
 			float newMaxHp = baseMaxHp + bonusMaxHp;
 
 			float speedBonus = Mathf.Clamp(foodStamina * 0.003f, 0f, 0.25f);
 			float speedMultiplier = 1f + speedBonus;
-			float frostDamage = Mathf.Max(0f, foodEitr * 0.5f);
+			speedPercent = speedBonus * 100f;
+			frostDamage = Mathf.Max(0f, foodEitr * 0.5f);
 
 			creature.SetMaxHealth(newMaxHp);
 			creature.Heal(Mathf.Max(10f, bonusMaxHp * 0.5f), true);
