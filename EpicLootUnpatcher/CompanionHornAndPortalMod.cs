@@ -14,7 +14,7 @@ namespace CompanionHornMod
 	{
 		public const string PluginGuid = "com.gabyl.valheim.companionhorn";
 		public const string PluginName = "Companion Horn";
-		public const string PluginVersion = "1.0.14";
+		public const string PluginVersion = "1.0.15";
 
 		internal static ManualLogSource ModLogger { get; private set; }
 		internal static CompanionHornPlugin Instance { get; private set; }
@@ -33,6 +33,22 @@ namespace CompanionHornMod
 				TryPatchPostfix(typeof(ZNetScene), "Awake", nameof(HornPatches.OnZNetSceneAwakePostfix));
 				TryPatchPostfix(typeof(Player), "FixedUpdate", nameof(HornPatches.OnPlayerFixedUpdatePostfix));
 				TryPatchPostfix(typeof(InventoryGui), "Hide", nameof(HornPatches.OnInventoryGuiHidePostfix));
+				TryPatchMethod(
+					AccessTools.Method(typeof(Container), "IsOwner"),
+					"Container.IsOwner",
+					prefix: nameof(HornPatches.OnContainerIsOwnerPrefix));
+				TryPatchMethod(
+					AccessTools.Method(typeof(Container), "SetInUse"),
+					"Container.SetInUse",
+					prefix: nameof(HornPatches.OnContainerSetInUsePrefix));
+				TryPatchMethod(
+					AccessTools.Method(typeof(Container), "Awake"),
+					"Container.Awake",
+					prefix: nameof(HornPatches.OnContainerAwakePrefix));
+				TryPatchMethod(
+					AccessTools.Method(typeof(Container), "StackAll"),
+					"Container.StackAll",
+					prefix: nameof(HornPatches.OnContainerStackAllPrefix));
 
 				var humanoidStartAttack = AccessTools.FirstMethod(
 					typeof(Humanoid),
@@ -95,11 +111,6 @@ namespace CompanionHornMod
 			}
 		}
 
-		private void OnGUI()
-		{
-			HornPatches.DrawHornSocketWindow();
-		}
-
 		private void OnDestroy()
 		{
 			if (harmony != null)
@@ -141,7 +152,6 @@ namespace CompanionHornMod
 		private static readonly string[] HornSourcePrefabNames =
 		{
 			"Tankard",
-			"TankardAnniversary",
 			"Tankard_dvergr",
 			"Club"
 		};
@@ -153,7 +163,6 @@ namespace CompanionHornMod
 		private const string CustomDataFoodEitrKey = "CompanionHorn_FoodEitr";
 
 		private const int MaxHornFoodCapacity = 20;
-		private const int FoodBatchSize = 5;
 
 		private const float BuffDurationSeconds = 600f;
 		private const float BehaviorTickSeconds = 0.5f;
@@ -190,9 +199,11 @@ namespace CompanionHornMod
 		private static bool localizationHooked;
 		private static float behaviorElapsed;
 
-		private static bool socketWindowOpen;
 		private static ItemDrop.ItemData activeHornItem;
-		private static Rect socketWindowRect = new Rect(460f, 140f, 360f, 300f);
+		private static Container hornContainer;
+		private static bool containerSyncing;
+		private static bool primaryAttackLatched;
+		private static bool secondaryAttackLatched;
 
 		private static int lastLoggedTamedCount = -1;
 		private static int lastLoggedFollowingCount = -1;
@@ -311,17 +322,12 @@ namespace CompanionHornMod
 			for (int i = 0; i < extraBehaviours.Length; i++)
 			{
 				MonoBehaviour mb = extraBehaviours[i];
-				if (mb == null)
+				if (mb == null || mb is ItemDrop || mb is ZNetView)
 				{
 					continue;
 				}
 
-				string typeName = mb.GetType().Name;
-				if (typeName.IndexOf("Tankard", StringComparison.OrdinalIgnoreCase) >= 0 ||
-					typeName.IndexOf("Consumable", StringComparison.OrdinalIgnoreCase) >= 0)
-				{
-					UnityEngine.Object.DestroyImmediate(mb);
-				}
+				UnityEngine.Object.DestroyImmediate(mb);
 			}
 
 			ItemDrop itemDrop = instance.GetComponent<ItemDrop>();
@@ -340,7 +346,7 @@ namespace CompanionHornMod
 			itemDrop.m_itemData.m_quality = 1;
 
 			shared.m_name = HornNameToken;
-			shared.m_description = "Bal: módváltás. Jobb/nagy támadás: ételfoglalat és táska. Munkapad: 1 bronz + 1 szarvasbőr.";
+			shared.m_description = "Támadás: egy módváltás. Nagy támadás: ételláda. Munkapad: 1 bronz + 1 szarvasbőr.";
 			shared.m_dlc = string.Empty;
 			shared.m_questItem = false;
 			shared.m_isDrink = false;
@@ -694,12 +700,62 @@ namespace CompanionHornMod
 			bool secondaryAttack = ExtractSecondaryAttackFlag(__args);
 			if (secondaryAttack)
 			{
-				OpenHornSocketAndInventory(localPlayer, rightItem);
+				ClearQueuedAttack(localPlayer, secondary: true);
+				if (!secondaryAttackLatched)
+				{
+					secondaryAttackLatched = true;
+					OpenHornContainer(localPlayer, rightItem);
+				}
+
 				return false;
 			}
 
-			CycleBehaviorModeForFollowingTamedCreatures(localPlayer);
+			ClearQueuedAttack(localPlayer, secondary: false);
+			if (!primaryAttackLatched)
+			{
+				primaryAttackLatched = true;
+				CycleBehaviorModeForFollowingTamedCreatures(localPlayer);
+			}
+
 			return false;
+		}
+
+		private static void ClearQueuedAttack(Player player, bool secondary)
+		{
+			if (player == null)
+			{
+				return;
+			}
+
+			Traverse traverse = Traverse.Create(player);
+			if (secondary)
+			{
+				traverse.Field("m_queuedSecondAttackTimer").SetValue(0f);
+				return;
+			}
+
+			traverse.Field("m_queuedAttackTimer").SetValue(0f);
+		}
+
+		private static void ReleaseAttackLatches(Player player)
+		{
+			if (player == null)
+			{
+				return;
+			}
+
+			Traverse traverse = Traverse.Create(player);
+			bool primaryHeld = traverse.Field("m_attack").GetValue<bool>() || traverse.Field("m_attackHold").GetValue<bool>();
+			bool secondaryHeld = traverse.Field("m_secondaryAttack").GetValue<bool>() || traverse.Field("m_secondaryAttackHold").GetValue<bool>();
+			if (!primaryHeld)
+			{
+				primaryAttackLatched = false;
+			}
+
+			if (!secondaryHeld)
+			{
+				secondaryAttackLatched = false;
+			}
 		}
 
 		private static bool ExtractSecondaryAttackFlag(object[] args)
@@ -720,20 +776,263 @@ namespace CompanionHornMod
 			return false;
 		}
 
+		internal static bool OnContainerAwakePrefix(Container __instance)
+		{
+			return __instance == null || __instance.gameObject.name != "CompanionHornContainer";
+		}
+
+		internal static bool OnContainerStackAllPrefix(Container __instance)
+		{
+			if (__instance != hornContainer)
+			{
+				return true;
+			}
+
+			Inventory inventory = __instance.GetInventory();
+			Player player = Player.m_localPlayer;
+			if (inventory != null && player != null)
+			{
+				inventory.StackAll(player.GetInventory(), true);
+			}
+
+			return false;
+		}
+
+		internal static bool OnContainerIsOwnerPrefix(Container __instance, ref bool __result)
+		{
+			if (__instance != hornContainer)
+			{
+				return true;
+			}
+
+			__result = true;
+			return false;
+		}
+
+		internal static bool OnContainerSetInUsePrefix(Container __instance, bool inUse)
+		{
+			if (__instance != hornContainer)
+			{
+				return true;
+			}
+
+			Traverse.Create(__instance).Field("m_inUse").SetValue(inUse);
+			return false;
+		}
+
 		internal static void OnInventoryGuiHidePostfix()
 		{
-			socketWindowOpen = false;
+			if (activeHornItem != null && hornContainer != null)
+			{
+				SyncContainerToHorn(Player.m_localPlayer, hornContainer.GetInventory(), activeHornItem);
+			}
+
 			activeHornItem = null;
 		}
 
-		private static void OpenHornSocketAndInventory(Player player, ItemDrop.ItemData hornItem)
+		private static void OpenHornContainer(Player player, ItemDrop.ItemData hornItem)
 		{
-			activeHornItem = hornItem;
-			socketWindowOpen = true;
-
-			if (InventoryGui.instance != null && !InventoryGui.IsVisible())
+			if (player == null || hornItem == null || InventoryGui.instance == null)
 			{
-				InventoryGui.instance.Show(null);
+				return;
+			}
+
+			Container container = EnsureHornContainer();
+			activeHornItem = hornItem;
+			LoadHornIntoContainer(hornItem, container.GetInventory());
+			container.transform.position = player.transform.position;
+			InventoryGui.instance.Show(container);
+		}
+
+		private static Container EnsureHornContainer()
+		{
+			if (hornContainer != null)
+			{
+				return hornContainer;
+			}
+
+			GameObject containerObject = new GameObject("CompanionHornContainer");
+			containerObject.SetActive(false);
+			UnityEngine.Object.DontDestroyOnLoad(containerObject);
+
+			hornContainer = containerObject.AddComponent<Container>();
+			hornContainer.m_name = HornDisplayName;
+			hornContainer.m_width = 5;
+			hornContainer.m_height = 1;
+
+			Inventory inventory = new Inventory(HornDisplayName, null, 5, 1);
+			Traverse.Create(hornContainer).Field("m_inventory").SetValue(inventory);
+			inventory.m_onChanged += OnHornContainerChanged;
+			return hornContainer;
+		}
+
+		private static void OnHornContainerChanged()
+		{
+			if (containerSyncing || activeHornItem == null || hornContainer == null)
+			{
+				return;
+			}
+
+			SyncContainerToHorn(Player.m_localPlayer, hornContainer.GetInventory(), activeHornItem);
+		}
+
+		private static void LoadHornIntoContainer(ItemDrop.ItemData horn, Inventory inventory)
+		{
+			if (inventory == null)
+			{
+				return;
+			}
+
+			containerSyncing = true;
+			try
+			{
+				inventory.RemoveAll();
+				if (!TryGetHornFoodData(horn, out string prefabName, out int count, out _, out _, out _) || ObjectDB.instance == null)
+				{
+					return;
+				}
+
+				int remaining = Math.Min(count, MaxHornFoodCapacity);
+				while (remaining > 0)
+				{
+					ItemDrop.ItemData added = inventory.AddItem(prefabName, remaining, 1, 0, 0L, string.Empty, false);
+					if (added == null || added.m_stack <= 0)
+					{
+						break;
+					}
+
+					remaining -= added.m_stack;
+				}
+			}
+			finally
+			{
+				containerSyncing = false;
+			}
+		}
+
+		private static void SyncContainerToHorn(Player player, Inventory inventory, ItemDrop.ItemData horn)
+		{
+			if (containerSyncing || inventory == null || horn == null)
+			{
+				return;
+			}
+
+			containerSyncing = true;
+			try
+			{
+				List<ItemDrop.ItemData> items = inventory.GetAllItems();
+				if (items == null)
+				{
+					ClearHornFoodData(horn);
+					return;
+				}
+
+				string keptPrefab = null;
+				float keptHp = 0f;
+				float keptStamina = 0f;
+				float keptEitr = 0f;
+				int keptCount = 0;
+				List<ItemDrop.ItemData> snapshot = new List<ItemDrop.ItemData>(items);
+				for (int i = 0; i < snapshot.Count; i++)
+				{
+					ItemDrop.ItemData item = snapshot[i];
+					if (item == null || item.m_shared == null || item.m_stack <= 0)
+					{
+						continue;
+					}
+
+					string prefabName = item.m_dropPrefab != null ? item.m_dropPrefab.name : string.Empty;
+					bool isFood = item.m_shared.m_food > 0f && !string.IsNullOrEmpty(prefabName);
+					if (!isFood)
+					{
+						ReturnAmountToPlayer(player, inventory, item, item.m_stack);
+						continue;
+					}
+
+					if (keptPrefab == null)
+					{
+						keptPrefab = prefabName;
+						keptHp = item.m_shared.m_food;
+						keptStamina = item.m_shared.m_foodStamina;
+						keptEitr = item.m_shared.m_foodEitr;
+					}
+
+					if (!string.Equals(prefabName, keptPrefab, StringComparison.Ordinal))
+					{
+						ReturnAmountToPlayer(player, inventory, item, item.m_stack);
+						continue;
+					}
+
+					int room = MaxHornFoodCapacity - keptCount;
+					if (room <= 0)
+					{
+						ReturnAmountToPlayer(player, inventory, item, item.m_stack);
+						continue;
+					}
+
+					if (item.m_stack > room)
+					{
+						ReturnAmountToPlayer(player, inventory, item, item.m_stack - room);
+						keptCount += room;
+					}
+					else
+					{
+						keptCount += item.m_stack;
+					}
+				}
+
+				if (keptCount <= 0 || string.IsNullOrEmpty(keptPrefab))
+				{
+					ClearHornFoodData(horn);
+				}
+				else
+				{
+					SetHornFoodData(horn, keptPrefab, keptCount, keptHp, keptStamina, keptEitr);
+				}
+			}
+			finally
+			{
+				containerSyncing = false;
+			}
+		}
+
+		private static void ReturnAmountToPlayer(Player player, Inventory containerInventory, ItemDrop.ItemData item, int amount)
+		{
+			if (containerInventory == null || item == null || amount <= 0)
+			{
+				return;
+			}
+
+			string prefabName = item.m_dropPrefab != null ? item.m_dropPrefab.name : string.Empty;
+			int quality = item.m_quality;
+			int variant = item.m_variant;
+			long crafterId = item.m_crafterID;
+			string crafterName = item.m_crafterName;
+			bool cheated = item.m_cheated;
+			containerInventory.RemoveItem(item, amount);
+
+			if (player == null || string.IsNullOrEmpty(prefabName))
+			{
+				return;
+			}
+
+			ItemDrop.ItemData added = player.GetInventory().AddItem(prefabName, amount, quality, variant, crafterId, crafterName, cheated);
+			if (added != null || ObjectDB.instance == null)
+			{
+				return;
+			}
+
+			GameObject prefab = ObjectDB.instance.GetItemPrefab(prefabName);
+			if (prefab == null)
+			{
+				return;
+			}
+
+			GameObject dropped = UnityEngine.Object.Instantiate(prefab, player.transform.position + Vector3.up, Quaternion.identity);
+			ItemDrop drop = dropped.GetComponent<ItemDrop>();
+			if (drop != null && drop.m_itemData != null)
+			{
+				drop.m_itemData.m_stack = amount;
 			}
 		}
 
@@ -863,6 +1162,12 @@ namespace CompanionHornMod
 			if (__instance == null || __instance != Player.m_localPlayer)
 			{
 				return;
+			}
+
+			ReleaseAttackLatches(__instance);
+			if (hornContainer != null && activeHornItem != null)
+			{
+				hornContainer.transform.position = __instance.transform.position;
 			}
 
 			behaviorElapsed += Time.fixedDeltaTime;
@@ -1464,266 +1769,6 @@ namespace CompanionHornMod
 				{
 					SetAiTargetCreature(ai, attacker);
 				}
-			}
-		}
-
-		internal static void DrawHornSocketWindow()
-		{
-			if (!socketWindowOpen || !InventoryGui.IsVisible())
-			{
-				return;
-			}
-
-			Player localPlayer = Player.m_localPlayer;
-			if (localPlayer == null || activeHornItem == null)
-			{
-				return;
-			}
-
-			Cursor.lockState = CursorLockMode.None;
-			Cursor.visible = true;
-
-			socketWindowRect = GUI.Window(
-				982451,
-				socketWindowRect,
-				id => DrawSocketWindowContent(localPlayer, activeHornItem),
-				"Kürt ételfoglalat");
-		}
-
-		private static void DrawSocketWindowContent(Player player, ItemDrop.ItemData horn)
-		{
-			TryGetHornFoodData(horn, out string foodPrefab, out int count, out float foodHp, out float foodStamina, out float foodEitr);
-
-			GUILayout.Label($"Foglalat: {(string.IsNullOrEmpty(foodPrefab) || count <= 0 ? "Üres" : $"{foodPrefab} {count}/{MaxHornFoodCapacity}")}");
-			if (count > 0)
-			{
-				GUILayout.Label($"Értékek: HP {foodHp:0} | Sta {foodStamina:0} | Eitr {foodEitr:0}");
-			}
-
-			GUILayout.Space(8f);
-			GUILayout.Label($"Táskában lévő ételek (max {FoodBatchSize} db/kattintás, limit {MaxHornFoodCapacity}):");
-
-			Inventory inv = player.GetInventory();
-			List<ItemDrop.ItemData> items = inv != null ? inv.GetAllItems() : null;
-			bool foundAnyFood = false;
-
-			if (items != null)
-			{
-				for (int i = 0; i < items.Count; i++)
-				{
-					ItemDrop.ItemData item = items[i];
-					if (item == null || item.m_shared == null || item.m_shared.m_food <= 0f || item.m_stack <= 0)
-					{
-						continue;
-					}
-
-					foundAnyFood = true;
-					string prefabName = item.m_dropPrefab != null ? item.m_dropPrefab.name : item.m_shared.m_name;
-					int allowedBatch = CalculateBatchDepositAmount(horn, item, prefabName);
-					string label = $"{prefabName} ({item.m_stack}) [+{item.m_shared.m_food:0} HP] -> +{allowedBatch}";
-
-					GUI.enabled = allowedBatch > 0;
-					if (GUILayout.Button(label))
-					{
-						DepositBatchFoodToHorn(player, inv, item, horn, prefabName);
-					}
-					GUI.enabled = true;
-				}
-			}
-
-			if (!foundAnyFood)
-			{
-				GUILayout.Label("Nincs étel a táskában.");
-			}
-
-			GUILayout.Space(8f);
-			if (count > 0 && GUILayout.Button("1 db kivétele a táskába"))
-			{
-				WithdrawOneFoodFromHorn(player, inv, horn, foodPrefab, count, foodHp, foodStamina, foodEitr);
-			}
-
-			if (GUILayout.Button("Bezárás"))
-			{
-				socketWindowOpen = false;
-				activeHornItem = null;
-			}
-
-			GUI.DragWindow(new Rect(0f, 0f, 10000f, 24f));
-		}
-
-		private static int CalculateBatchDepositAmount(ItemDrop.ItemData horn, ItemDrop.ItemData foodItem, string prefabName)
-		{
-			if (foodItem == null || foodItem.m_stack <= 0)
-			{
-				return 0;
-			}
-
-			TryGetHornFoodData(horn, out string currentPrefab, out int currentCount, out _, out _, out _);
-			bool isSameFood = currentCount > 0 &&
-				!string.IsNullOrEmpty(currentPrefab) &&
-				string.Equals(currentPrefab, prefabName, StringComparison.OrdinalIgnoreCase);
-
-			int existingInHorn = isSameFood ? currentCount : 0;
-			int freeCapacity = Math.Max(0, MaxHornFoodCapacity - existingInHorn);
-			if (freeCapacity <= 0)
-			{
-				return 0;
-			}
-
-			return Math.Min(FoodBatchSize, Math.Min(foodItem.m_stack, freeCapacity));
-		}
-
-		private static void DepositBatchFoodToHorn(
-			Player player,
-			Inventory inv,
-			ItemDrop.ItemData foodItem,
-			ItemDrop.ItemData horn,
-			string prefabName)
-		{
-			if (player == null || inv == null || foodItem == null || horn == null)
-			{
-				return;
-			}
-
-			TryGetHornFoodData(horn, out string currentPrefab, out int currentCount, out float currentHp, out float currentSta, out float currentEitr);
-
-			bool isSwitchingFood = currentCount > 0 &&
-				!string.IsNullOrEmpty(currentPrefab) &&
-				!string.Equals(currentPrefab, prefabName, StringComparison.OrdinalIgnoreCase);
-
-			if (isSwitchingFood)
-			{
-				if (!TryReturnAllFoodToInventory(player, inv, horn, currentPrefab, currentCount, currentHp, currentSta, currentEitr))
-				{
-					SendNonRepetitiveMessage(player, "Nincs elég hely a táskában a meglévő étel kivételéhez", 4f);
-					return;
-				}
-
-				currentCount = 0;
-			}
-
-			int freeCapacity = Math.Max(0, MaxHornFoodCapacity - currentCount);
-			int amountToDeposit = Math.Min(FoodBatchSize, Math.Min(foodItem.m_stack, freeCapacity));
-			if (amountToDeposit <= 0)
-			{
-				SendNonRepetitiveMessage(player, $"A kürt megtelt (max {MaxHornFoodCapacity} db)", 3f);
-				return;
-			}
-
-			float hp = foodItem.m_shared.m_food;
-			float stamina = foodItem.m_shared.m_foodStamina;
-			float eitr = foodItem.m_shared.m_foodEitr;
-
-			inv.RemoveItem(foodItem, amountToDeposit);
-			int nextCount = currentCount + amountToDeposit;
-			SetHornFoodData(horn, prefabName, nextCount, hp, stamina, eitr);
-
-			string msg = isSwitchingFood
-				? $"Kicserélve: {prefabName} +{amountToDeposit} db ({nextCount}/{MaxHornFoodCapacity})"
-				: $"Betéve: {prefabName} +{amountToDeposit} db ({nextCount}/{MaxHornFoodCapacity})";
-
-			SendNonRepetitiveMessage(player, msg, 2f);
-		}
-
-		private static bool TryReturnAllFoodToInventory(
-			Player player,
-			Inventory inv,
-			ItemDrop.ItemData horn,
-			string foodPrefab,
-			int count,
-			float foodHp,
-			float foodStamina,
-			float foodEitr)
-		{
-			if (count <= 0 || string.IsNullOrEmpty(foodPrefab) || inv == null || ObjectDB.instance == null)
-			{
-				return true;
-			}
-
-			GameObject prefab = ObjectDB.instance.GetItemPrefab(foodPrefab);
-			if (prefab == null)
-			{
-				return false;
-			}
-
-			ItemDrop itemDrop = prefab.GetComponent<ItemDrop>();
-			if (itemDrop == null || itemDrop.m_itemData == null)
-			{
-				return false;
-			}
-
-			int maxStack = Math.Max(1, itemDrop.m_itemData.m_shared.m_maxStackSize);
-			int remainingToReturn = count;
-			List<ItemDrop.ItemData> addedClones = new List<ItemDrop.ItemData>();
-
-			while (remainingToReturn > 0)
-			{
-				int chunk = Math.Min(remainingToReturn, maxStack);
-				ItemDrop.ItemData clone = itemDrop.m_itemData.Clone();
-				clone.m_stack = chunk;
-
-				if (!inv.AddItem(clone))
-				{
-					for (int i = 0; i < addedClones.Count; i++)
-					{
-						inv.RemoveItem(addedClones[i]);
-					}
-
-					int stillInHorn = count - (count - remainingToReturn);
-					SetHornFoodData(horn, foodPrefab, stillInHorn, foodHp, foodStamina, foodEitr);
-					return false;
-				}
-
-				addedClones.Add(clone);
-				remainingToReturn -= chunk;
-			}
-
-			ClearHornFoodData(horn);
-			return true;
-		}
-
-		private static void WithdrawOneFoodFromHorn(
-			Player player,
-			Inventory inv,
-			ItemDrop.ItemData horn,
-			string foodPrefab,
-			int count,
-			float foodHp,
-			float foodStamina,
-			float foodEitr)
-		{
-			if (count <= 0 || string.IsNullOrEmpty(foodPrefab) || inv == null || ObjectDB.instance == null)
-			{
-				return;
-			}
-
-			GameObject prefab = ObjectDB.instance.GetItemPrefab(foodPrefab);
-			if (prefab == null)
-			{
-				return;
-			}
-
-			ItemDrop.ItemData clone = prefab.GetComponent<ItemDrop>()?.m_itemData?.Clone();
-			if (clone == null)
-			{
-				return;
-			}
-
-			clone.m_stack = 1;
-			if (!inv.AddItem(clone))
-			{
-				SendNonRepetitiveMessage(player, "Nincs elég hely a táskában", 4f);
-				return;
-			}
-
-			int nextCount = count - 1;
-			if (nextCount <= 0)
-			{
-				ClearHornFoodData(horn);
-			}
-			else
-			{
-				SetHornFoodData(horn, foodPrefab, nextCount, foodHp, foodStamina, foodEitr);
 			}
 		}
 
