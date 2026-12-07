@@ -14,7 +14,7 @@ namespace CompanionHornMod
 	{
 		public const string PluginGuid = "com.gabyl.valheim.companionhorn";
 		public const string PluginName = "Companion Horn";
-		public const string PluginVersion = "1.0.17";
+		public const string PluginVersion = "1.0.18";
 
 		internal static ManualLogSource ModLogger { get; private set; }
 		internal static CompanionHornPlugin Instance { get; private set; }
@@ -188,6 +188,8 @@ namespace CompanionHornMod
 		private static readonly Dictionary<int, CompanionBehaviorMode> CreatureModes = new Dictionary<int, CompanionBehaviorMode>();
 		private static readonly Dictionary<int, CompanionBehaviorMode> PendingModes = new Dictionary<int, CompanionBehaviorMode>();
 		private static readonly Dictionary<int, float> PendingModeReadyTimes = new Dictionary<int, float>();
+		private static readonly Dictionary<int, CompanionBehaviorMode> ModesBeforeContainerEat = new Dictionary<int, CompanionBehaviorMode>();
+		private static bool containerForcesEat;
 		private static readonly Dictionary<int, float> HeelOutOfRangeSince = new Dictionary<int, float>();
 		private static readonly Dictionary<int, ActiveFoodBuffState> ActiveBuffs = new Dictionary<int, ActiveFoodBuffState>();
 		private static readonly Dictionary<int, float> BaseMaxHealths = new Dictionary<int, float>();
@@ -834,6 +836,7 @@ namespace CompanionHornMod
 			}
 
 			activeHornItem = null;
+			RestoreModesAfterContainer();
 		}
 
 		private static void OpenHornContainer(Player player, ItemDrop.ItemData hornItem)
@@ -848,6 +851,7 @@ namespace CompanionHornMod
 			LoadHornIntoContainer(hornItem, container.GetInventory());
 			container.transform.position = player.transform.position;
 			InventoryGui.instance.Show(container);
+			ForceEatWhileContainerOpen(player);
 		}
 
 		private static Container EnsureHornContainer()
@@ -1123,11 +1127,21 @@ namespace CompanionHornMod
 			for (int i = 0; i < followers.Count; i++)
 			{
 				int id = followers[i].GetInstanceID();
-				CompanionBehaviorMode current = PendingModes.TryGetValue(id, out CompanionBehaviorMode pending)
-					? pending
-					: (CreatureModes.TryGetValue(id, out CompanionBehaviorMode active)
-						? active
-						: CompanionBehaviorMode.Aggressive);
+				CompanionBehaviorMode current;
+				if (containerForcesEat && ModesBeforeContainerEat.TryGetValue(id, out CompanionBehaviorMode savedMode))
+				{
+					current = PendingModes.TryGetValue(id, out CompanionBehaviorMode savedPending)
+						? savedPending
+						: savedMode;
+				}
+				else
+				{
+					current = PendingModes.TryGetValue(id, out CompanionBehaviorMode pending)
+						? pending
+						: (CreatureModes.TryGetValue(id, out CompanionBehaviorMode active)
+							? active
+							: CompanionBehaviorMode.Aggressive);
+				}
 
 				int nextIndex = (Array.IndexOf(ModeOrder, current) + 1) % ModeOrder.Length;
 				nextMode = ModeOrder[nextIndex];
@@ -1184,27 +1198,99 @@ namespace CompanionHornMod
 				}
 
 				PendingModes.Remove(id);
+				if (containerForcesEat)
+				{
+					ModesBeforeContainerEat[id] = mode;
+					appliedMode = mode;
+					appliedAny = true;
+					continue;
+				}
+
 				CompanionBehaviorMode previous = CreatureModes.TryGetValue(id, out CompanionBehaviorMode existing)
 					? existing
 					: CompanionBehaviorMode.Aggressive;
-				CreatureModes[id] = mode;
+				SetFollowerMode(id, mode, previous);
 				appliedMode = mode;
 				appliedAny = true;
-
-				if (mode != CompanionBehaviorMode.Scout)
-				{
-					ScoutAuthorizedTargetIds.Remove(id);
-				}
-
-				if (mode != CompanionBehaviorMode.Heel || previous != CompanionBehaviorMode.Heel)
-				{
-					HeelOutOfRangeSince.Remove(id);
-				}
 			}
 
-			if (appliedAny && player != null)
+			if (appliedAny && player != null && !containerForcesEat)
 			{
 				SendNonRepetitiveMessage(player, $"Érvényes: {GetModeHungarianName(appliedMode)}", 1f);
+			}
+		}
+
+		private static void ForceEatWhileContainerOpen(Player player)
+		{
+			if (containerForcesEat || player == null)
+			{
+				return;
+			}
+
+			containerForcesEat = true;
+			ModesBeforeContainerEat.Clear();
+			RememberAndForceEat(player);
+			SendNonRepetitiveMessage(player, "Etetés, amíg a láda nyitva", 1f);
+		}
+
+		private static void RememberAndForceEat(Player player)
+		{
+			List<Character> followers = GetFollowingTamedCreatures(player);
+			for (int i = 0; i < followers.Count; i++)
+			{
+				int id = followers[i].GetInstanceID();
+				if (!ModesBeforeContainerEat.ContainsKey(id))
+				{
+					ModesBeforeContainerEat[id] = CreatureModes.TryGetValue(id, out CompanionBehaviorMode current)
+						? current
+						: CompanionBehaviorMode.Aggressive;
+				}
+
+				if (!CreatureModes.TryGetValue(id, out CompanionBehaviorMode live) || live != CompanionBehaviorMode.Eat)
+				{
+					SetFollowerMode(id, CompanionBehaviorMode.Eat, ModesBeforeContainerEat[id]);
+				}
+			}
+		}
+
+		private static void RestoreModesAfterContainer()
+		{
+			if (!containerForcesEat)
+			{
+				return;
+			}
+
+			containerForcesEat = false;
+			CompanionBehaviorMode restored = CompanionBehaviorMode.Aggressive;
+			bool any = false;
+			foreach (KeyValuePair<int, CompanionBehaviorMode> pair in ModesBeforeContainerEat)
+			{
+				CompanionBehaviorMode previous = CreatureModes.TryGetValue(pair.Key, out CompanionBehaviorMode live)
+					? live
+					: CompanionBehaviorMode.Eat;
+				SetFollowerMode(pair.Key, pair.Value, previous);
+				restored = pair.Value;
+				any = true;
+			}
+
+			ModesBeforeContainerEat.Clear();
+			if (any)
+			{
+				SendNonRepetitiveMessage(Player.m_localPlayer, $"Vissza: {GetModeHungarianName(restored)}", 1f);
+			}
+		}
+
+		private static void SetFollowerMode(int id, CompanionBehaviorMode mode, CompanionBehaviorMode previous)
+		{
+			CreatureModes[id] = mode;
+			if (mode != CompanionBehaviorMode.Scout)
+			{
+				ScoutAuthorizedTargetIds.Remove(id);
+			}
+
+			if (mode != CompanionBehaviorMode.Heel || previous != CompanionBehaviorMode.Heel)
+			{
+				HeelOutOfRangeSince.Remove(id);
 			}
 		}
 
@@ -1241,6 +1327,10 @@ namespace CompanionHornMod
 			}
 
 			ApplyPendingModes(__instance);
+			if (containerForcesEat)
+			{
+				RememberAndForceEat(__instance);
+			}
 
 			behaviorElapsed += Time.fixedDeltaTime;
 			if (behaviorElapsed < BehaviorTickSeconds)

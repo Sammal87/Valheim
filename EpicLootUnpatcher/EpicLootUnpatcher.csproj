@@ -17,6 +17,9 @@
     <Reference Include="BepInEx">
       <HintPath>D:\Games\Valheim.REPACK-KaOs\BepInEx\core\BepInEx.dll</HintPath>
     </Reference>
+    <Reference Include="OdinArchitect">
+      <HintPath>..\..\..\Games\Valheim.REPACK-KaOs\BepInEx\plugins\OdinPlus-OdinArchitect-1.9.3\plugins\OdinArchitect\OdinArchitect.dll</HintPath>
+    </Reference>
     <Reference Include="UnityEngine">
       <HintPath>D:\Games\Valheim.REPACK-KaOs\valheim_Data\Managed\UnityEngine.dll</HintPath>
     </Reference>
