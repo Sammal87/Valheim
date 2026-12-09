@@ -17,8 +17,14 @@
     <Reference Include="BepInEx">
       <HintPath>D:\Games\Valheim.REPACK-KaOs\BepInEx\core\BepInEx.dll</HintPath>
     </Reference>
+    <Reference Include="Jotunn">
+      <HintPath>D:\Games\Valheim.REPACK-KaOs\BepInEx\plugins\ValheimModding-Jotunn-2.30.2 (1)\plugins\Jotunn.dll</HintPath>
+    </Reference>
     <Reference Include="OdinArchitect">
       <HintPath>..\..\..\Games\Valheim.REPACK-KaOs\BepInEx\plugins\OdinPlus-OdinArchitect-1.9.3\plugins\OdinArchitect\OdinArchitect.dll</HintPath>
+    </Reference>
+    <Reference Include="OdinsTraps">
+      <HintPath>..\..\..\Games\Valheim.REPACK-KaOs\BepInEx\plugins\OdinPlus-OdinsTraps-1.2.1\OdinsTraps.dll</HintPath>
     </Reference>
     <Reference Include="UnityEngine">
       <HintPath>D:\Games\Valheim.REPACK-KaOs\valheim_Data\Managed\UnityEngine.dll</HintPath>
