@@ -13,7 +13,7 @@ namespace OdinsTrapsBalance
 	{
 		public const string PluginGuid = "com.gabyl.valheim.odinstrapsbalance";
 		public const string PluginName = "OdinsTraps Balance";
-		public const string PluginVersion = "1.0.1";
+		public const string PluginVersion = "1.0.2";
 
 		internal static ManualLogSource Log { get; private set; }
 
@@ -25,6 +25,8 @@ namespace OdinsTrapsBalance
 			harmony.PatchAll(typeof(DisableLureRecipesOnCopy));
 			harmony.PatchAll(typeof(TuneMetalTrapPrefabs));
 			harmony.PatchAll(typeof(BlockTrapTriggeredStatus));
+			harmony.PatchAll(typeof(BlockTrappedStatusEffect));
+			harmony.PatchAll(typeof(StripTrappedAfterAoeAwake));
 			harmony.PatchAll(typeof(GateMetalTrapHits));
 			harmony.PatchAll(typeof(SkipTamedTrapActivation));
 			harmony.PatchAll(typeof(SkipTamedAoeTrigger));
@@ -135,12 +137,6 @@ namespace OdinsTrapsBalance
 		private const float SameShotWindowSeconds = 0.75f;
 		private const string NextKey = "gabyl_mt_next";
 		private const string WindowKey = "gabyl_mt_window";
-
-		private static readonly HashSet<string> TrappedEffects = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-		{
-			"Trapped",
-			"SE_Trapped"
-		};
 
 		// Pieces crafted from Unplaced_Metal_Trap.
 		internal static readonly string[] PrefabNames =
@@ -276,7 +272,7 @@ namespace OdinsTrapsBalance
 
 		private static void ClearTrapped(Aoe aoe, ref string effectName, string hashField)
 		{
-			if (string.IsNullOrEmpty(effectName) || !TrappedEffects.Contains(effectName.Trim()))
+			if (!BlockTrappedStatusEffect.IsTrappedName(effectName))
 			{
 				return;
 			}
@@ -323,6 +319,50 @@ namespace OdinsTrapsBalance
 		private static bool Prefix()
 		{
 			return false;
+		}
+	}
+
+	[HarmonyPatch(typeof(SEMan))]
+	internal static class BlockTrappedStatusEffect
+	{
+		private static readonly int TrappedHash = "Trapped".GetStableHashCode();
+		private static readonly int SeTrappedHash = "SE_Trapped".GetStableHashCode();
+
+		internal static bool IsTrappedName(string effectName)
+		{
+			return !string.IsNullOrEmpty(effectName)
+				&& effectName.IndexOf("trapped", StringComparison.OrdinalIgnoreCase) >= 0;
+		}
+
+		[HarmonyPatch(nameof(SEMan.AddStatusEffect), new System.Type[] { typeof(int), typeof(bool), typeof(int), typeof(float), typeof(short) })]
+		[HarmonyPrefix]
+		private static bool BlockHash(int nameHash)
+		{
+			return nameHash != TrappedHash && nameHash != SeTrappedHash;
+		}
+
+		[HarmonyPatch(nameof(SEMan.AddStatusEffect), new System.Type[] { typeof(StatusEffect), typeof(bool), typeof(int), typeof(float), typeof(short) })]
+		[HarmonyPrefix]
+		private static bool BlockEffect(StatusEffect statusEffect)
+		{
+			if (statusEffect == null)
+			{
+				return true;
+			}
+
+			return !IsTrappedName(statusEffect.m_name) && !IsTrappedName(statusEffect.name);
+		}
+	}
+
+	[HarmonyPatch(typeof(Aoe), "Awake")]
+	internal static class StripTrappedAfterAoeAwake
+	{
+		private static void Postfix(Aoe __instance)
+		{
+			if (__instance != null && MetalTrapFamily.IsFamily(__instance))
+			{
+				MetalTrapFamily.ApplyAoe(__instance);
+			}
 		}
 	}
 
