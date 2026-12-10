@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using BepInEx;
 using BepInEx.Logging;
@@ -13,7 +14,7 @@ namespace OdinsTrapsBalance
 	{
 		public const string PluginGuid = "com.gabyl.valheim.odinstrapsbalance";
 		public const string PluginName = "OdinsTraps Balance";
-		public const string PluginVersion = "1.0.2";
+		public const string PluginVersion = "1.0.3";
 
 		internal static ManualLogSource Log { get; private set; }
 
@@ -30,6 +31,10 @@ namespace OdinsTrapsBalance
 			harmony.PatchAll(typeof(GateMetalTrapHits));
 			harmony.PatchAll(typeof(SkipTamedTrapActivation));
 			harmony.PatchAll(typeof(SkipTamedAoeTrigger));
+			harmony.PatchAll(typeof(TuneHandTrapItem));
+			harmony.PatchAll(typeof(ReapplyHandTrapWeight));
+			harmony.PatchAll(typeof(NoRefundOnOneShot));
+			harmony.PatchAll(typeof(DestroyAfterTrapTrigger));
 
 			var write = AccessTools.Method(AccessTools.TypeByName("OdinsTraps.TrapDamage"), "Write");
 			if (write != null)
@@ -72,6 +77,7 @@ namespace OdinsTrapsBalance
 				return;
 			}
 
+			HandTrapStack.ForceAmount(objectDB);
 			var prefab = AccessTools.Field(__instance.GetType(), "Prefab")?.GetValue(__instance) as GameObject;
 			if (prefab == null || !PrefabNames.Contains(Utils.GetPrefabName(prefab)))
 			{
@@ -118,6 +124,7 @@ namespace OdinsTrapsBalance
 		private static void Postfix(ObjectDB __instance)
 		{
 			LureRecipeStrip.Strip(__instance);
+			HandTrapStack.ForceAmount(__instance);
 		}
 	}
 
@@ -128,6 +135,7 @@ namespace OdinsTrapsBalance
 		private static void Postfix(ObjectDB __instance)
 		{
 			LureRecipeStrip.Strip(__instance);
+			HandTrapStack.ForceAmount(__instance);
 		}
 	}
 
@@ -187,6 +195,11 @@ namespace OdinsTrapsBalance
 			{
 				traps[i].m_rearmCooldown = (int)CooldownSeconds;
 				traps[i].m_forceStagger = false;
+			}
+
+			if (root.GetComponent<OneShotTrap>() == null)
+			{
+				root.AddComponent<OneShotTrap>();
 			}
 		}
 
@@ -381,7 +394,13 @@ namespace OdinsTrapsBalance
 				return false;
 			}
 
-			return MetalTrapFamily.AllowHit(__instance);
+			if (!MetalTrapFamily.AllowHit(__instance))
+			{
+				return false;
+			}
+
+			__instance.GetComponentInParent<OneShotTrap>()?.ArmDestruction();
+			return true;
 		}
 	}
 
@@ -406,6 +425,11 @@ namespace OdinsTrapsBalance
 		[HarmonyPrefix]
 		private static bool OnTriggerEnter(Aoe __instance, Collider collider)
 		{
+			if (__instance != null && MetalTrapFamily.IsFamily(__instance) && TamedCreatures.IsActivator(collider))
+			{
+				__instance.GetComponentInParent<OneShotTrap>()?.ArmDestruction();
+			}
+
 			return AllowTrigger(__instance, collider);
 		}
 
@@ -447,6 +471,210 @@ namespace OdinsTrapsBalance
 			}
 
 			return tameable != null && tameable.IsTamed();
+		}
+
+		internal static bool IsActivator(Collider collider)
+		{
+			if (collider == null || IsTamed(collider))
+			{
+				return false;
+			}
+
+			return collider.GetComponentInParent<Character>() != null;
+		}
+	}
+
+	internal static class HandTrapStack
+	{
+		internal const string ItemName = "Unplaced_Metal_Trap";
+		internal const int CraftAmount = 10;
+
+		private static float baseWeight = -1f;
+
+		internal static void ApplyItem()
+		{
+			var field = AccessTools.Field(typeof(OdinsTraps.OdinsTraps), "UnplacedMetalTrap");
+			object item = field?.GetValue(null);
+			if (item == null)
+			{
+				return;
+			}
+
+			AccessTools.Property(item.GetType(), "CraftAmount")?.SetValue(item, CraftAmount);
+			var prefab = AccessTools.Field(item.GetType(), "Prefab")?.GetValue(item) as GameObject;
+			ApplyWeight(prefab != null ? prefab.GetComponent<ItemDrop>() : null);
+		}
+
+		internal static void ApplyWeight(ItemDrop drop)
+		{
+			if (drop == null || drop.m_itemData == null || drop.m_itemData.m_shared == null)
+			{
+				return;
+			}
+
+			if (baseWeight < 0f)
+			{
+				baseWeight = drop.m_itemData.m_shared.m_weight;
+			}
+
+			drop.m_itemData.m_shared.m_weight = baseWeight * 0.5f;
+		}
+
+		internal static void ForceAmount(ObjectDB objectDB)
+		{
+			if (objectDB?.m_recipes == null)
+			{
+				return;
+			}
+
+			for (int i = 0; i < objectDB.m_recipes.Count; i++)
+			{
+				Recipe recipe = objectDB.m_recipes[i];
+				if (recipe == null || recipe.m_item == null)
+				{
+					continue;
+				}
+
+				if (Utils.GetPrefabName(recipe.m_item.gameObject) == ItemName)
+				{
+					recipe.m_amount = CraftAmount;
+				}
+			}
+		}
+	}
+
+	[HarmonyPatch(typeof(OdinsTraps.OdinsTraps), "Awake")]
+	internal static class TuneHandTrapItem
+	{
+		private static void Postfix()
+		{
+			HandTrapStack.ApplyItem();
+		}
+	}
+
+	[HarmonyPatch(typeof(FejdStartup), "Awake")]
+	internal static class ReapplyHandTrapWeight
+	{
+		[HarmonyPriority(Priority.Last)]
+		private static void Postfix()
+		{
+			HandTrapStack.ApplyItem();
+		}
+	}
+
+	[HarmonyPatch(typeof(Piece), nameof(Piece.DropResources))]
+	internal static class NoRefundOnOneShot
+	{
+		private static bool Prefix(Piece __instance)
+		{
+			OneShotTrap shot = __instance != null ? __instance.GetComponent<OneShotTrap>() : null;
+			return shot == null || !shot.SuppressDrops;
+		}
+	}
+
+	[HarmonyPatch(typeof(Trap), "TriggerTrap")]
+	internal static class DestroyAfterTrapTrigger
+	{
+		private static void Postfix(Trap __instance)
+		{
+			if (__instance != null && MetalTrapFamily.IsFamily(__instance))
+			{
+				__instance.GetComponent<OneShotTrap>()?.ArmDestruction();
+			}
+		}
+	}
+
+	public sealed class OneShotTrap : MonoBehaviour
+	{
+		private const string RpcName = "gabyl_mt_destroy";
+
+		internal bool SuppressDrops { get; private set; }
+
+		private ZNetView netView;
+		private bool registered;
+		private bool armed;
+		private bool destroyed;
+
+		private void Awake()
+		{
+			netView = GetComponent<ZNetView>();
+			TryRegister();
+		}
+
+		private void Start()
+		{
+			TryRegister();
+		}
+
+		internal void ArmDestruction()
+		{
+			if (armed || destroyed)
+			{
+				return;
+			}
+
+			armed = true;
+			StartCoroutine(DestroyNextFrame());
+		}
+
+		private IEnumerator DestroyNextFrame()
+		{
+			yield return null;
+			if (destroyed || netView == null || !netView.IsValid())
+			{
+				yield break;
+			}
+
+			if (netView.IsOwner())
+			{
+				RPC_Destroy(0L);
+			}
+			else
+			{
+				netView.InvokeRPC(RpcName);
+			}
+		}
+
+		private void TryRegister()
+		{
+			if (registered)
+			{
+				return;
+			}
+
+			if (netView == null)
+			{
+				netView = GetComponent<ZNetView>();
+			}
+
+			if (netView == null)
+			{
+				return;
+			}
+
+			netView.Register(RpcName, (Action<long>)RPC_Destroy);
+			registered = true;
+		}
+
+		private void RPC_Destroy(long sender)
+		{
+			if (destroyed || netView == null || !netView.IsOwner())
+			{
+				return;
+			}
+
+			destroyed = true;
+			SuppressDrops = true;
+			Piece piece = GetComponent<Piece>();
+			if (piece != null)
+			{
+				piece.m_resources = Array.Empty<Piece.Requirement>();
+			}
+
+			if (ZNetScene.instance != null)
+			{
+				ZNetScene.instance.Destroy(gameObject);
+			}
 		}
 	}
 }
