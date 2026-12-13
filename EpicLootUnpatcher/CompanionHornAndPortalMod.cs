@@ -1236,6 +1236,7 @@ namespace CompanionHornMod
 		private static void RememberAndForceEat(Player player)
 		{
 			List<Character> followers = GetFollowingTamedCreatures(player);
+			ItemDrop.ItemData hornWithFood = FindHornWithFood(player);
 			for (int i = 0; i < followers.Count; i++)
 			{
 				int id = followers[i].GetInstanceID();
@@ -1249,6 +1250,19 @@ namespace CompanionHornMod
 				if (!CreatureModes.TryGetValue(id, out CompanionBehaviorMode live) || live != CompanionBehaviorMode.Eat)
 				{
 					SetFollowerMode(id, CompanionBehaviorMode.Eat, ModesBeforeContainerEat[id]);
+				}
+
+				Character creature = followers[i];
+				float distToPlayer = Vector3.Distance(creature.transform.position, player.transform.position);
+				if (distToPlayer > HeelArriveDistanceMeters)
+				{
+					TeleportFollowerBesidePlayer(creature, player);
+					SendNonRepetitiveMessage(player, $"{GetDisplayName(creature)} etetéshez teleportált", 1f);
+				}
+
+				if (hornWithFood != null && CreatureNeedsImmediateFeed(creature))
+				{
+					TryConsumeFoodFromHornForCreature(player, creature, hornWithFood);
 				}
 			}
 		}
@@ -1462,6 +1476,15 @@ namespace CompanionHornMod
 					if (aiTraverse.Field("m_fleeing").FieldExists())
 					{
 						aiTraverse.Field("m_fleeing").SetValue(false);
+					}
+
+					if (mode == CompanionBehaviorMode.Eat
+						&& containerForcesEat
+						&& distToPlayer > HeelArriveDistanceMeters)
+					{
+						TeleportFollowerBesidePlayer(creature, player);
+						SendNonRepetitiveMessage(player, $"{GetDisplayName(creature)} etetéshez teleportált", 1f);
+						break;
 					}
 
 					if (mode == CompanionBehaviorMode.Heel && distToPlayer > HeelArriveDistanceMeters)
@@ -1758,7 +1781,8 @@ namespace CompanionHornMod
 			bool hasBuff = ActiveBuffs.TryGetValue(id, out ActiveFoodBuffState existingBuff) && existingBuff.RemainingSeconds > 0f;
 			Tameable tameable = creature.GetComponent<Tameable>();
 			bool hungry = tameable != null && tameable.IsHungry();
-			if (!hungry && hasBuff)
+			bool injuredWhileFeeding = containerForcesEat && IsCreatureInjured(creature);
+			if (!hungry && hasBuff && !injuredWhileFeeding)
 			{
 				return;
 			}
@@ -2126,6 +2150,28 @@ namespace CompanionHornMod
 			{
 				traverse.Field("m_targetCreature").SetValue(target);
 			}
+		}
+
+		private static bool CreatureNeedsImmediateFeed(Character creature)
+		{
+			if (creature == null)
+			{
+				return false;
+			}
+
+			int id = creature.GetInstanceID();
+			bool hasBuff = ActiveBuffs.TryGetValue(id, out ActiveFoodBuffState buff) && buff.RemainingSeconds > 0f;
+			return !hasBuff || IsCreatureInjured(creature);
+		}
+
+		private static bool IsCreatureInjured(Character creature)
+		{
+			if (creature == null)
+			{
+				return false;
+			}
+
+			return creature.GetHealth() + 0.5f < creature.GetMaxHealth();
 		}
 
 		private static void TeleportFollowerBesidePlayer(Character creature, Player player)
