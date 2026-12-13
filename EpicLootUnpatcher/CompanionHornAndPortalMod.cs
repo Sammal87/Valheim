@@ -1834,10 +1834,10 @@ namespace CompanionHornMod
 			}
 
 			float baseMaxHp = BaseMaxHealths[id];
-			bonusMaxHp = Mathf.Max(0f, foodHp * 1.5f);
+			bonusMaxHp = Mathf.Max(0f, foodHp * 1.6f);
 			float newMaxHp = baseMaxHp + bonusMaxHp;
 
-			float speedBonus = Mathf.Clamp(foodStamina * 0.003f, 0f, 0.25f);
+			float speedBonus = Mathf.Clamp(foodStamina * 0.005f, 0.1f, 0.40f);
 			float speedMultiplier = 1f + speedBonus;
 			speedPercent = speedBonus * 100f;
 			frostDamage = Mathf.Max(0f, foodEitr * 0.5f);

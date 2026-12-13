@@ -13,7 +13,7 @@ namespace CompanionFollowerMod
 	{
 		public const string PluginGuid = "com.gabyl.valheim.companionfollower";
 		public const string PluginName = "Companion Follower";
-		public const string PluginVersion = "1.5.1";
+		public const string PluginVersion = "1.6.0";
 
 		internal static ManualLogSource ModLogger { get; private set; }
 		internal static CompanionFollowerPlugin Instance { get; private set; }
@@ -43,6 +43,15 @@ namespace CompanionFollowerMod
 						typeof(CompanionFollowerPatch),
 						nameof(CompanionFollowerPatch.OnCharacterAwakePostfix)));
 					harmony.Patch(characterAwakeMethod, postfix: awakePostfix);
+				}
+
+				var characterDamageMethod = AccessTools.Method(typeof(Character), "Damage", new Type[] { typeof(HitData) });
+				if (characterDamageMethod != null)
+				{
+					var damagePrefix = new HarmonyMethod(AccessTools.Method(
+						typeof(CompanionFollowerPatch),
+						nameof(CompanionFollowerPatch.OnCharacterDamagePrefix)));
+					harmony.Patch(characterDamageMethod, prefix: damagePrefix);
 				}
 
 				var characterOnDeathMethod = AccessTools.Method(typeof(Character), "OnDeath");
@@ -79,6 +88,15 @@ namespace CompanionFollowerMod
 
 	internal static class CompanionFollowerPatch
 	{
+		private enum CompanionBuffType
+		{
+			None = 0,
+			Swiftness = 1,
+			Vitality = 2,
+			Toughness = 3,
+			Ferocity = 4
+		}
+
 		private const float TeleportDistanceMeters = 75f;
 		private const float NormalSpeedRadiusMeters = 10f;
 		private const float MaxSpeedScaleDistanceMeters = 75f;
@@ -90,13 +108,20 @@ namespace CompanionFollowerMod
 		private const float HealAmountOnEat = 15f;
 		private const int WoodCostPerFeed = 10;
 		private const int WoodCostPerRevive = 10;
-		private const int WoodCostForStarUpgrade = 30;
+		private const int WoodCostForOneStarUpgrade = 20;
+		private const int WoodCostForTwoStarUpgrade = 30;
+		private const int OneStarLevel = 2;
+		private const int TwoStarLevel = 3;
 		private const float ReviveDelaySeconds = 10f;
 		private const float ReviveCooldownSeconds = 60f;
 		private const float RangedPreferredDistanceMeters = 9f;
 		private const float RangedRetreatTriggerDistanceMeters = 7.5f;
 		private const float CriticalHealthRatio = 0.25f;
 		private const float StrongEnemyHealthThreshold = 250f;
+		private const float SwiftnessSpeedMultiplier = 1.2f;
+		private const float VitalityHealthMultiplier = 1.25f;
+		private const float ToughnessIncomingDamageMultiplier = 0.8f;
+		private const float FerocityOutgoingDamageMultiplier = 1.2f;
 		private const string WoodPrefabName = "Wood";
 		private const string WizardryPrefabSuffix = "_TW";
 
@@ -108,8 +133,11 @@ namespace CompanionFollowerMod
 		private static readonly Dictionary<int, float> OriginalFlySlowSpeeds = new Dictionary<int, float>();
 		private static readonly Dictionary<string, Character> TrackedWizardrySummons = new Dictionary<string, Character>(StringComparer.OrdinalIgnoreCase);
 		private static readonly Dictionary<int, int> LastAlertedThreatBySummon = new Dictionary<int, int>();
-		private static readonly HashSet<int> StarUpgradedInstances = new HashSet<int>();
+		private static readonly Dictionary<int, CompanionBuffType> ActiveBuffsByInstance = new Dictionary<int, CompanionBuffType>();
+		private static readonly HashSet<int> VitalityAppliedInstances = new HashSet<int>();
 		private static readonly HashSet<int> PendingReviveInstances = new HashSet<int>();
+		private static readonly Dictionary<int, int> RevivedCreatureLevelsByInstance = new Dictionary<int, int>();
+		private static readonly Dictionary<int, CompanionBuffType> RevivedCreatureBuffsByInstance = new Dictionary<int, CompanionBuffType>();
 
 		internal static void OnPlayerFixedUpdatePostfix(Player __instance)
 		{
@@ -151,21 +179,51 @@ namespace CompanionFollowerMod
 
 			if (CompanionFollowerPlugin.Instance != null)
 			{
-				CompanionFollowerPlugin.Instance.StartCoroutine(TryApplyStarUpgradeNextFrame(__instance));
+				CompanionFollowerPlugin.Instance.StartCoroutine(TryInitializeSummonNextFrame(__instance));
 			}
 		}
 
-		private static IEnumerator TryApplyStarUpgradeNextFrame(Character character)
+		internal static void OnCharacterDamagePrefix(Character __instance, HitData hit)
+		{
+			if (hit == null)
+			{
+				return;
+			}
+
+			try
+			{
+				if (__instance != null && !__instance.IsPlayer())
+				{
+					int victimInstanceId = __instance.GetInstanceID();
+					if (ActiveBuffsByInstance.TryGetValue(victimInstanceId, out CompanionBuffType victimBuff) &&
+						victimBuff == CompanionBuffType.Toughness)
+					{
+						hit.m_damage.Modify(ToughnessIncomingDamageMultiplier);
+					}
+				}
+
+				Character attacker = hit.GetAttacker();
+				if (attacker != null && !attacker.IsPlayer())
+				{
+					int attackerInstanceId = attacker.GetInstanceID();
+					if (ActiveBuffsByInstance.TryGetValue(attackerInstanceId, out CompanionBuffType attackerBuff) &&
+						attackerBuff == CompanionBuffType.Ferocity)
+					{
+						hit.m_damage.Modify(FerocityOutgoingDamageMultiplier);
+					}
+				}
+			}
+			catch (Exception exception)
+			{
+				CompanionFollowerPlugin.ModLogger?.LogWarning($"CompanionFollowerPatch damage buff error: {exception.Message}");
+			}
+		}
+
+		private static IEnumerator TryInitializeSummonNextFrame(Character character)
 		{
 			yield return null;
 
 			if (character == null || character.IsDead())
-			{
-				yield break;
-			}
-
-			int instanceId = character.GetInstanceID();
-			if (StarUpgradedInstances.Contains(instanceId))
 			{
 				yield break;
 			}
@@ -183,37 +241,165 @@ namespace CompanionFollowerMod
 				(monsterArtificialIntelligence != null && monsterArtificialIntelligence.GetFollowTarget() == localPlayer.gameObject) ||
 				Vector3.Distance(character.transform.position, localPlayer.transform.position) <= 12f;
 
-			if (!isOwnedOrFollowing || character.GetLevel() > 1)
+			if (!isOwnedOrFollowing)
 			{
 				yield break;
 			}
 
-			Inventory inventory = localPlayer.GetInventory();
-			if (inventory == null || CountWoodInInventory(inventory) < WoodCostForStarUpgrade)
-			{
-				yield break;
-			}
-
-			if (!ConsumeWoodAmountFromInventory(inventory, WoodCostForStarUpgrade))
-			{
-				yield break;
-			}
-
-			StarUpgradedInstances.Add(instanceId);
-			ApplyOneStarUpgrade(character);
-
-			string creatureName = GetCreatureDisplayName(character);
-			localPlayer.Message(
-				MessageHud.MessageType.TopLeft,
-				$"{creatureName} ★ megidézve (-{WoodCostForStarUpgrade} fa)");
+			EnsureRandomBuffAssigned(localPlayer, character, announceBuff: true);
+			TryApplyStarUpgrade(localPlayer, character);
 		}
 
-		private static void ApplyOneStarUpgrade(Character character)
+		private static void EnsureRandomBuffAssigned(Player player, Character character, bool announceBuff)
 		{
-			character.SetLevel(2);
-			float newMaxHealth = character.GetMaxHealth() * 2f;
-			character.SetMaxHealth(newMaxHealth);
-			character.SetHealth(newMaxHealth);
+			if (character == null || character.IsDead())
+			{
+				return;
+			}
+
+			int instanceIdentifier = character.GetInstanceID();
+			if (ActiveBuffsByInstance.TryGetValue(instanceIdentifier, out CompanionBuffType existingBuff))
+			{
+				ApplyNonDamageBuffEffects(character, existingBuff);
+				return;
+			}
+
+			CompanionBuffType[] availableBuffs = new CompanionBuffType[]
+			{
+				CompanionBuffType.Swiftness,
+				CompanionBuffType.Vitality,
+				CompanionBuffType.Toughness,
+				CompanionBuffType.Ferocity
+			};
+
+			int randomIndex = UnityEngine.Random.Range(0, availableBuffs.Length);
+			CompanionBuffType selectedBuff = availableBuffs[randomIndex];
+			ActiveBuffsByInstance[instanceIdentifier] = selectedBuff;
+
+			ApplyNonDamageBuffEffects(character, selectedBuff);
+
+			if (announceBuff && player != null)
+			{
+				string creatureName = GetCreatureDisplayName(character);
+				string buffDescription = GetBuffDisplayDescription(selectedBuff);
+				player.Message(
+					MessageHud.MessageType.TopLeft,
+					$"{creatureName} buff: {buffDescription}");
+			}
+		}
+
+		private static void ApplyNonDamageBuffEffects(Character character, CompanionBuffType buffType)
+		{
+			if (character == null || character.IsDead() || buffType == CompanionBuffType.None)
+			{
+				return;
+			}
+
+			if (buffType == CompanionBuffType.Vitality)
+			{
+				int instanceIdentifier = character.GetInstanceID();
+				if (!VitalityAppliedInstances.Contains(instanceIdentifier))
+				{
+					float boostedMaxHealth = character.GetMaxHealth() * VitalityHealthMultiplier;
+					character.SetMaxHealth(boostedMaxHealth);
+					character.SetHealth(boostedMaxHealth);
+					VitalityAppliedInstances.Add(instanceIdentifier);
+				}
+			}
+		}
+
+		private static string GetBuffDisplayDescription(CompanionBuffType buffType)
+		{
+			switch (buffType)
+			{
+				case CompanionBuffType.Swiftness:
+					return "Gyorsaság (+20% sebesség)";
+				case CompanionBuffType.Vitality:
+					return "Vitalitás (+25% max HP)";
+				case CompanionBuffType.Toughness:
+					return "Keménység (-20% bejövő sebzés)";
+				case CompanionBuffType.Ferocity:
+					return "Harci lendület (+20% sebzés)";
+				default:
+					return "Alap";
+			}
+		}
+
+		private static void TryApplyStarUpgrade(Player player, Character character)
+		{
+			if (player == null || character == null || character.IsDead())
+			{
+				return;
+			}
+
+			int currentLevel = Math.Max(1, character.GetLevel());
+			if (currentLevel >= TwoStarLevel)
+			{
+				return;
+			}
+
+			int targetLevel;
+			int woodCost;
+
+			if (currentLevel == 1)
+			{
+				targetLevel = OneStarLevel;
+				woodCost = WoodCostForOneStarUpgrade;
+			}
+			else if (currentLevel == OneStarLevel)
+			{
+				targetLevel = TwoStarLevel;
+				woodCost = WoodCostForTwoStarUpgrade;
+			}
+			else
+			{
+				return;
+			}
+
+			Inventory playerInventory = player.GetInventory();
+			if (playerInventory == null || CountWoodInInventory(playerInventory) < woodCost)
+			{
+				return;
+			}
+
+			if (!ConsumeWoodAmountFromInventory(playerInventory, woodCost))
+			{
+				return;
+			}
+
+			ApplyVanillaStarLevel(character, targetLevel);
+
+			if (ActiveBuffsByInstance.TryGetValue(character.GetInstanceID(), out CompanionBuffType buffType) &&
+				buffType == CompanionBuffType.Vitality)
+			{
+				float boostedMaxHealth = character.GetMaxHealth() * VitalityHealthMultiplier;
+				character.SetMaxHealth(boostedMaxHealth);
+				character.SetHealth(boostedMaxHealth);
+				VitalityAppliedInstances.Add(character.GetInstanceID());
+			}
+
+			string creatureName = GetCreatureDisplayName(character);
+			string starLabel = targetLevel == TwoStarLevel ? "2★" : "1★";
+			player.Message(
+				MessageHud.MessageType.TopLeft,
+				$"{creatureName} {starLabel} szintre fejlesztve (-{woodCost} fa)");
+		}
+
+		private static void ApplyVanillaStarLevel(Character character, int targetLevel)
+		{
+			if (character == null)
+			{
+				return;
+			}
+
+			ZNetView netView = character.GetComponent<ZNetView>();
+			if (netView != null && netView.IsValid())
+			{
+				netView.ClaimOwnership();
+			}
+
+			character.SetLevel(targetLevel);
+			character.SetHealth(character.GetMaxHealth());
 		}
 
 		private static void MarkCharacterAsTamed(Tameable tameable)
@@ -318,13 +504,19 @@ namespace CompanionFollowerMod
 			RestoreSpeedIfModified(__instance);
 			LastAlertedThreatBySummon.Remove(instanceId);
 
+			int savedLevel = Math.Max(1, __instance.GetLevel());
+			CompanionBuffType savedBuff = ActiveBuffsByInstance.TryGetValue(instanceId, out CompanionBuffType currentBuff)
+				? currentBuff
+				: CompanionBuffType.None;
+
+			CleanupInstanceTracking(instanceId);
+
 			string creatureName = GetCreatureDisplayName(__instance);
 			localPlayer.Message(
 				MessageHud.MessageType.TopLeft,
 				$"{creatureName} újjáidéződik 10 mp múlva (-{WoodCostPerRevive} fa, -{EitrCostPerRevive:0} Eitr)");
 
 			string summonPrefabName = prefabName;
-			bool wasStarred = __instance.GetLevel() > 1;
 
 			if (ZNetScene.instance != null && __instance.gameObject != null)
 			{
@@ -334,7 +526,7 @@ namespace CompanionFollowerMod
 			if (CompanionFollowerPlugin.Instance != null)
 			{
 				CompanionFollowerPlugin.Instance.StartCoroutine(
-					DelayedSummonNextToPlayer(summonPrefabName, creatureName, wasStarred, instanceId));
+					DelayedSummonNextToPlayer(summonPrefabName, creatureName, savedLevel, savedBuff, instanceId));
 			}
 
 			return false;
@@ -343,7 +535,8 @@ namespace CompanionFollowerMod
 		private static IEnumerator DelayedSummonNextToPlayer(
 			string prefabName,
 			string displayName,
-			bool wasStarred,
+			int savedLevel,
+			CompanionBuffType savedBuff,
 			int previousInstanceId)
 		{
 			yield return new WaitForSeconds(ReviveDelaySeconds);
@@ -368,10 +561,19 @@ namespace CompanionFollowerMod
 
 			if (spawnedCharacter != null)
 			{
-				if (wasStarred)
+				int spawnedInstanceId = spawnedCharacter.GetInstanceID();
+
+				if (savedLevel > 1)
 				{
-					StarUpgradedInstances.Add(spawnedCharacter.GetInstanceID());
-					ApplyOneStarUpgrade(spawnedCharacter);
+					RevivedCreatureLevelsByInstance[spawnedInstanceId] = savedLevel;
+					ApplyVanillaStarLevel(spawnedCharacter, savedLevel);
+				}
+
+				if (savedBuff != CompanionBuffType.None)
+				{
+					RevivedCreatureBuffsByInstance[spawnedInstanceId] = savedBuff;
+					ActiveBuffsByInstance[spawnedInstanceId] = savedBuff;
+					ApplyNonDamageBuffEffects(spawnedCharacter, savedBuff);
 				}
 
 				Tameable tameable = spawnedCharacter.GetComponent<Tameable>();
@@ -396,6 +598,10 @@ namespace CompanionFollowerMod
 			{
 				return;
 			}
+
+			int instanceIdentifier = __instance.GetInstanceID();
+			RestoreSpeedIfModified(__instance);
+			CleanupInstanceTracking(instanceIdentifier);
 
 			Player localPlayer = Player.m_localPlayer;
 			if (localPlayer == null)
@@ -476,19 +682,23 @@ namespace CompanionFollowerMod
 
 				if (isWizardrySummon)
 				{
-					if (TrackedWizardrySummons.TryGetValue(prefabName, out Character previousCharacter) && previousCharacter != null && previousCharacter != character)
+					if (TrackedWizardrySummons.TryGetValue(prefabName, out Character previousCharacter) &&
+						previousCharacter != null &&
+						previousCharacter != character)
 					{
 						DespawnPreviousSummon(previousCharacter);
 					}
 
 					TrackedWizardrySummons[prefabName] = character;
 
+					EnsureRandomBuffAssigned(player, character, announceBuff: true);
+					TryApplyStarUpgrade(player, character);
 					TuneRangedSummonBehavior(player, character, monsterArtificialIntelligence);
 					CheckAndNotifyThreat(player, character, monsterArtificialIntelligence);
 				}
 
 				float distance = Vector3.Distance(character.transform.position, playerPosition);
-				float currentMultiplier = CalculateSpeedMultiplier(distance);
+				float currentMultiplier = CalculateSpeedMultiplier(character, distance);
 
 				ApplyScaledSpeed(character, currentMultiplier);
 
@@ -661,7 +871,7 @@ namespace CompanionFollowerMod
 			}
 
 			RestoreSpeedIfModified(previousCharacter);
-			LastAlertedThreatBySummon.Remove(previousCharacter.GetInstanceID());
+			CleanupInstanceTracking(previousCharacter.GetInstanceID());
 
 			ZNetView netView = previousCharacter.GetComponent<ZNetView>();
 			if (netView != null && netView.IsValid())
@@ -675,6 +885,15 @@ namespace CompanionFollowerMod
 			}
 
 			UnityEngine.Object.Destroy(previousCharacter.gameObject);
+		}
+
+		private static void CleanupInstanceTracking(int instanceIdentifier)
+		{
+			LastAlertedThreatBySummon.Remove(instanceIdentifier);
+			ActiveBuffsByInstance.Remove(instanceIdentifier);
+			VitalityAppliedInstances.Remove(instanceIdentifier);
+			RevivedCreatureLevelsByInstance.Remove(instanceIdentifier);
+			RevivedCreatureBuffsByInstance.Remove(instanceIdentifier);
 		}
 
 		private static void TryTeleportFollowerWithEitr(Player player, Character character, Vector3 targetPosition)
@@ -692,16 +911,28 @@ namespace CompanionFollowerMod
 				$"{creatureName} teleportált (-{EitrCostPerTeleport:0} Eitr)");
 		}
 
-		private static float CalculateSpeedMultiplier(float distance)
+		private static float CalculateSpeedMultiplier(Character character, float distance)
 		{
+			float multiplier;
 			if (distance <= NormalSpeedRadiusMeters)
 			{
-				return 1.0f;
+				multiplier = 1.0f;
+			}
+			else
+			{
+				float scaleSpan = Mathf.Max(0.01f, MaxSpeedScaleDistanceMeters - NormalSpeedRadiusMeters);
+				float progress = Mathf.Clamp01((distance - NormalSpeedRadiusMeters) / scaleSpan);
+				multiplier = Mathf.Lerp(1.0f, MaxSpeedMultiplier, progress);
 			}
 
-			float scaleSpan = Mathf.Max(0.01f, MaxSpeedScaleDistanceMeters - NormalSpeedRadiusMeters);
-			float progress = Mathf.Clamp01((distance - NormalSpeedRadiusMeters) / scaleSpan);
-			return Mathf.Lerp(1.0f, MaxSpeedMultiplier, progress);
+			if (character != null &&
+				ActiveBuffsByInstance.TryGetValue(character.GetInstanceID(), out CompanionBuffType buffType) &&
+				buffType == CompanionBuffType.Swiftness)
+			{
+				multiplier *= SwiftnessSpeedMultiplier;
+			}
+
+			return multiplier;
 		}
 
 		private static bool IsCreatureBusyOrScared(MonsterAI monsterAi)
